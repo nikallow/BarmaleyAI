@@ -1,0 +1,44 @@
+[tools]
+python = "3.14.10"
+uv = "0.13.10"
+dbmate = "2.38.2"
+
+[env]
+UV_PYTHON_DOWNLOADS = "never"
+UV_PYTHON_PREFERENCE = "only-system"
+
+[tasks.sync]
+description = "Install project dependencies"
+run = "uv sync"
+
+[tasks.fmt]
+description = "Fix imports and format Python"
+run = ["uv run ruff check --fix .", "uv run ruff format ."]
+
+[tasks.lint]
+description = "Check Python style"
+run = ["uv run ruff check .", "uv run ruff format --check ."]
+
+[tasks.typecheck]
+description = "Check Python types"
+run = "uv run mypy"
+
+[tasks.test]
+description = "Run tests"
+run = "uv run pytest"
+
+[tasks.check]
+description = "Run all local checks"
+run = ["uv run ruff check .", "uv run ruff format --check .", "uv run mypy", "uv run pytest"]
+
+[tasks.up]
+description = "Start development infrastructure"
+run = "docker compose --env-file deploy/.env -f deploy/compose.yaml up -d"
+
+[tasks.down]
+description = "Stop development infrastructure"
+run = "docker compose --env-file deploy/.env -f deploy/compose.yaml down"
+
+[tasks.migrate]
+description = "Apply application SQL migrations"
+run = "dbmate -e ASSISTANT_DATABASE_URL --no-dump-schema up"

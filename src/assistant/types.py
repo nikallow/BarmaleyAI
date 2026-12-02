@@ -30,6 +30,14 @@ class TurnOutput:
     messages: tuple[Obj, ...]
 
 
+class TurnError(Exception):
+    """A terminal agent failure identified by a stable application error code."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 @dataclass(frozen=True)
 class Actor:
     owner_id: str
@@ -184,6 +192,8 @@ class ApprovedEffect:
     proposal_id: str
     tool_name: str
     arguments_json: str
+    policy_version: str
+    workspace_version: str
 
 
 @dataclass(frozen=True)

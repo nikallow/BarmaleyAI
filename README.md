@@ -21,6 +21,7 @@ Copy `.env.example` and `deploy/.env.example` to `.env` and `deploy/.env`. Fill 
 
 Create a restricted virtual key in LiteLLM and put it in `.env`. Configure `assistant-embedding` separately when an embedding endpoint is available.
 
-`mise run migrate` applies migrations; `mise run down` stops services. DB initialization runs only on a fresh volume.
+Set `ASSISTANT_DATABASE_URL` in the environment or `.env` and run `mise run migrate` to apply the application schema.
+`mise run down` stops services. DB initialization runs only on a fresh volume.
 
 `src/assistant/` — application; `deploy/` — infrastructure; `migrations/` — SQL; `tests/` — tests.

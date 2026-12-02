@@ -8,6 +8,11 @@ type TargetOS = Literal["linux", "windows"]
 type Channel = Literal["cli", "telegram"]
 type TerminalStatus = Literal["completed", "failed", "cancelled", "uncertain"]
 type TaskStatus = Literal["queued", "running", TerminalStatus]
+type TaskKind = Literal["turn", "effect"]
+type MemoryVisibility = Literal["conversation", "owner"]
+type EffectOutcome = Literal["succeeded", "failed", "uncertain"]
+type EffectStatus = Literal["pending", EffectOutcome]
+type EffectEventName = Literal["confirmed", TerminalStatus]
 
 
 @dataclass(frozen=True)
@@ -61,7 +66,7 @@ class TaskRef:
 class TaskView:
     id: str
     conversation_id: str
-    text: str
+    text: str | None
     status: TaskStatus
     cancel_requested: bool
     final_text: str | None
@@ -70,6 +75,9 @@ class TaskView:
     deadline_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+    kind: TaskKind
+    source: Channel
+    proposal_id: str | None
 
 
 @dataclass(frozen=True)
@@ -77,6 +85,7 @@ class TurnJob:
     scope: Scope
     text: str
     deadline_at: datetime
+    source: Channel
 
     @property
     def ref(self) -> TaskRef:
@@ -89,6 +98,124 @@ class MessageRecord:
     task_id: str
     data: Obj
     created_at: datetime
+
+
+@dataclass(frozen=True)
+class ApplicationEvent:
+    seq: int
+    task_id: str
+    name: EffectEventName
+    proposal_id: str
+    tool_name: str
+    result: str | None
+    error_code: str | None
+    created_at: datetime
+
+
+type ConversationItem = MessageRecord | ApplicationEvent
+
+
+@dataclass(frozen=True)
+class Summary:
+    through_seq: int
+    text: str
+
+
+@dataclass(frozen=True)
+class HistorySnapshot:
+    summary: Summary | None
+    history_seq: int
+    items: tuple[ConversationItem, ...]
+
+
+@dataclass(frozen=True)
+class Embedding:
+    """Model identifies a compatible embedding space."""
+
+    model: str
+    vector: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class MessageRef:
+    conversation: str
+    seq: int
+
+
+@dataclass(frozen=True)
+class MemoryRecord:
+    id: str
+    owner: str
+    source: MessageRef
+    visibility: MemoryVisibility
+    content: str
+    embedding: Embedding
+
+
+@dataclass(frozen=True)
+class MemoryHit:
+    id: str
+    content: str
+    distance: float
+    source: MessageRef
+
+
+@dataclass(frozen=True)
+class EffectAuthorization:
+    policy_version: str
+    workspace_version: str
+    grants: frozenset[str]
+
+
+@dataclass(frozen=True)
+class Proposal:
+    id: str
+    origin: Scope
+    tool_name: str
+    arguments_json: str
+    preview: Json
+    authorization: EffectAuthorization
+    expires_at: datetime
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class ApprovedEffect:
+    proposal_id: str
+    tool_name: str
+    arguments_json: str
+
+
+@dataclass(frozen=True)
+class EffectJob:
+    scope: Scope
+    effect: ApprovedEffect
+    deadline_at: datetime
+    source: Channel
+
+    @property
+    def ref(self) -> TaskRef:
+        return TaskRef(self.scope.task, self.scope.owner)
+
+
+type Job = TurnJob | EffectJob
+
+
+@dataclass(frozen=True)
+class EffectRecord:
+    id: str
+    task_id: str
+    invocation_key: str
+    tool_name: str
+    status: EffectStatus
+    created_at: datetime
+    finished_at: datetime | None
+
+
+@dataclass(frozen=True)
+class EffectIntent:
+    effect: EffectRecord
+    created: bool
 
 
 @dataclass(frozen=True)

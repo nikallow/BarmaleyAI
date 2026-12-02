@@ -3,7 +3,17 @@ from logging import getLogger
 
 from .ports import AgentServiceStore, StoreNotFoundError
 from .runtime import AuthorizationError, RuntimeSettings
-from .types import Actor, Channel, Conversation, ConversationItem, SubmitRequest, TaskRef, TaskStatus, TaskView
+from .types import (
+    Actor,
+    Channel,
+    Conversation,
+    ConversationItem,
+    Proposal,
+    SubmitRequest,
+    TaskRef,
+    TaskStatus,
+    TaskView,
+)
 
 _log = getLogger(__name__)
 
@@ -92,14 +102,19 @@ class AgentService:
         _log.info("task_cancel_requested", extra={"task_id": task_id, "status": status})
         return status
 
-    async def confirm(self, actor: Actor, proposal_id: str, *, source: Channel, delivery_key: str) -> TaskRef:
+    async def get_proposal(self, actor: Actor, proposal_id: str) -> Proposal:
         self._settings.require_owner(actor)
-        _validate_delivery(source, delivery_key)
-
         proposal = await self._store.get_proposal(actor, proposal_id)
         if proposal is None:
             raise StoreNotFoundError("Proposal not found")
 
+        return proposal
+
+    async def confirm(self, actor: Actor, proposal_id: str, *, source: Channel, delivery_key: str) -> TaskRef:
+        self._settings.require_owner(actor)
+        _validate_delivery(source, delivery_key)
+
+        proposal = await self.get_proposal(actor, proposal_id)
         origin = proposal.origin
         try:
             authorization = self._settings.authorize(actor, origin.workspace, origin.target_os)

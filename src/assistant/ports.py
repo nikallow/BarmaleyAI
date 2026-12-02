@@ -2,7 +2,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
 
 from .types import (
     Actor,
@@ -44,6 +44,29 @@ class StoreNotFoundError(LookupError):
 
 class StoreConflictError(ValueError):
     """The request conflicts with persisted input or state."""
+
+
+class StoreUnavailableError(RuntimeError):
+    """A database failure safe to report at the application boundary."""
+
+    def __init__(
+        self,
+        reason: Literal[
+            "pool_acquisition_timeout", "sql_execution_timeout", "database_operation_timeout", "database_error"
+        ],
+        *,
+        retryable: bool = False,
+    ) -> None:
+        self.reason = reason
+        self.retryable = retryable
+        super().__init__(
+            {
+                "pool_acquisition_timeout": "Timed out acquiring a database connection.",
+                "sql_execution_timeout": "Database statement timed out.",
+                "database_operation_timeout": "Database operation timed out.",
+                "database_error": "Database operation failed.",
+            }[reason]
+        )
 
 
 class WorkerGuardError(RuntimeError):
@@ -93,6 +116,7 @@ class WorkerStore(Protocol):
         """Finalize a claimed job.
 
         Pending cancellation permits cancelled or uncertain. Unresolved effects require uncertain.
+        Unsuccessful outcomes expose journaled successes through the task view and Telegram delivery.
         A completed effect returns final_text. A completed turn also requires output.
         With reconcile enabled, resolve these races and supply default Telegram delivery under the task lock.
         """

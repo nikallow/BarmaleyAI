@@ -14,6 +14,9 @@ type EffectOutcome = Literal["succeeded", "failed", "uncertain"]
 type EffectStatus = Literal["pending", EffectOutcome]
 type EffectEventName = Literal["confirmed", TerminalStatus]
 
+CANCELLED_AFTER_EFFECTS = "cancelled_after_effects"
+COMPLETED_EFFECTS_WARNING = "External actions already completed and remain in effect."
+
 
 @dataclass(frozen=True)
 class Scope:
@@ -86,6 +89,7 @@ class TaskView:
     kind: TaskKind
     source: Channel
     proposal_id: str | None
+    completed_effects: bool = False
 
 
 @dataclass(frozen=True)

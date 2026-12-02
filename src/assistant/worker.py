@@ -1,9 +1,13 @@
 import asyncio
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractContextManager, AsyncExitStack, ExitStack, asynccontextmanager, nullcontext
 from datetime import UTC, datetime
 from json import dumps
 from logging import getLogger
 
 from psycopg import Error
+from psycopg.errors import QueryCanceled
+from psycopg_pool import PoolTimeout
 
 from .ports import (
     CheckWorkerGuard,
@@ -11,13 +15,17 @@ from .ports import (
     RunTurn,
     StoreConflictError,
     StoreNotFoundError,
+    StoreUnavailableError,
     WorkerGuardError,
+    WorkerQueue,
     WorkerStore,
 )
 from .runtime import AuthorizationError, RuntimeSettings
 from .types import Actor, EffectJob, Job, TaskOutcome, TurnError, TurnOutput
 
 _log = getLogger(__name__)
+
+type Watchdog = Callable[[float], AbstractContextManager[None]]
 
 
 class WorkerError(RuntimeError):
@@ -32,28 +40,36 @@ class Worker:
         *,
         run_turn: RunTurn | None = None,
         run_effect: RunEffect | None = None,
+        watchdog: Watchdog | None = None,
     ) -> None:
         self._store = store
         self._settings = settings
         self._run_turn = run_turn
         self._run_effect = run_effect
+        self._watchdog = watchdog
 
     async def run(self, stop: asyncio.Event) -> None:
         """Run until stop is set. The caller owns the Store and awaits worker shutdown."""
         try:
-            async with self._store.worker_guard(self._settings.guard_timeout) as queue:
+            async with self._worker_guard() as queue:
                 _log.info("worker_started")
                 if stop.is_set():
                     return
 
-                recovered = await queue.recover_interrupted()
+                with self._watch_database():
+                    async with asyncio.timeout(self._settings.guard_timeout):
+                        recovered = await queue.recover_interrupted()
+
                 _log.info("worker_recovered", extra={"recovered_count": recovered})
                 while not stop.is_set():
-                    await queue.check_guard()
-                    if stop.is_set():
-                        break
+                    with self._watch_database():
+                        await queue.check_guard()
+                        if stop.is_set():
+                            break
 
-                    job = await queue.claim_next()
+                        async with asyncio.timeout(self._settings.guard_timeout):
+                            job = await queue.claim_next()
+
                     if job is None:
                         try:
                             async with asyncio.timeout(self._settings.poll_interval):
@@ -67,19 +83,45 @@ class Worker:
         except WorkerGuardError:
             _log.error("worker_ownership_unavailable")
             raise
-        except Error, TimeoutError, StoreNotFoundError, StoreConflictError:
-            _log.error("worker_persistence_failed")
+        except (Error, TimeoutError, StoreNotFoundError, StoreConflictError, StoreUnavailableError) as exc:
+            if isinstance(exc, StoreUnavailableError):
+                reason = exc.reason
+            elif isinstance(exc, PoolTimeout):
+                reason = "pool_acquisition_timeout"
+            elif isinstance(exc, QueryCanceled):
+                reason = "sql_execution_timeout"
+            elif isinstance(exc, TimeoutError):
+                reason = "database_operation_timeout"
+            else:
+                reason = "database_error"
+
+            _log.error("worker_persistence_failed", extra={"reason": reason})
             raise WorkerError("Worker could not establish durable task state") from None
         finally:
             _log.info("worker_stopped")
+
+    @asynccontextmanager
+    async def _worker_guard(self) -> AsyncIterator[WorkerQueue]:
+        with ExitStack() as cleanup_watchdog:
+            async with AsyncExitStack() as guard:
+                with self._watch_database():
+                    queue = await guard.enter_async_context(self._store.worker_guard(self._settings.guard_timeout))
+
+                try:
+                    yield queue
+                finally:
+                    # The execution has already stopped. Keep this deadline armed through guard exit.
+                    cleanup_watchdog.enter_context(self._watch(self._settings.shutdown_grace))
 
     async def _process(self, job: Job, stop: asyncio.Event, check_guard: CheckWorkerGuard) -> None:
         try:
             outcome = await self._run_job(job, stop, check_guard)
         except asyncio.CancelledError:
+            grace = self._settings.shutdown_grace
             try:
-                async with asyncio.timeout(self._settings.shutdown_grace):
-                    await self._finish(job, TaskOutcome("failed", error_code="worker_shutdown"), check_guard)
+                with self._watch(grace):
+                    async with asyncio.timeout(grace):
+                        await self._finish(job, TaskOutcome("failed", error_code="worker_shutdown"), check_guard)
             except Exception:
                 _log.error("task_shutdown_finalization_failed", extra={"task_id": job.ref.id})
             raise
@@ -87,8 +129,10 @@ class Worker:
         await self._finish(job, outcome, check_guard)
 
     async def _finish(self, job: Job, outcome: TaskOutcome, check_guard: CheckWorkerGuard) -> None:
-        await check_guard()
-        status = await self._store.finish(job.ref, outcome, reconcile=True)
+        with self._watch_database():
+            await check_guard()
+            status = await self._store.finish(job.ref, outcome, reconcile=True)
+
         _log.info("task_finished", extra={"task_id": job.ref.id, "status": status})
 
     async def _run_job(self, job: Job, stop: asyncio.Event, check_guard: CheckWorkerGuard) -> TaskOutcome:
@@ -100,43 +144,48 @@ class Worker:
         if stop.is_set():
             return TaskOutcome("failed", error_code="worker_shutdown")
 
-        if not await self._authorized(job):
-            return TaskOutcome("failed", error_code="authorization_changed")
+        with self._watch_database():
+            if not await self._authorized(job):
+                return TaskOutcome("failed", error_code="authorization_changed")
 
-        if await self._cancel_requested(job):
-            return TaskOutcome("cancelled", error_code="cancelled")
+            if await self._store.is_cancel_requested(job.ref):
+                return TaskOutcome("cancelled", error_code="cancelled")
 
-        await check_guard()
+            await check_guard()
+
         if stop.is_set():
             return TaskOutcome("failed", error_code="worker_shutdown")
 
         if deadline <= loop.time():
             return TaskOutcome("failed", error_code="deadline_exceeded")
 
-        execution = asyncio.create_task(self._execute(job, deadline))
-        try:
-            while not execution.done():
-                await asyncio.wait({execution}, timeout=self._settings.poll_interval)
-                if execution.done():
-                    break
+        # Cover the deadline even if the executor blocks the asyncio event loop.
+        with self._watch(deadline - loop.time() + self._settings.shutdown_grace):
+            execution = asyncio.create_task(self._execute(job, deadline))
+            try:
+                while not execution.done():
+                    if stop.is_set():
+                        return TaskOutcome("failed", error_code="worker_shutdown")
 
-                if stop.is_set():
-                    return TaskOutcome("failed", error_code="worker_shutdown")
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        return TaskOutcome("failed", error_code="deadline_exceeded")
 
-                await check_guard()
-                if not execution.done() and await self._cancel_requested(job):
-                    return TaskOutcome("cancelled", error_code="cancelled")
+                    done, _ = await asyncio.wait({execution}, timeout=min(remaining, self._settings.poll_interval))
+                    if done or stop.is_set() or loop.time() >= deadline:
+                        continue
 
-            if execution.cancelled():
-                return TaskOutcome("failed", error_code="executor_cancelled")
+                    with self._watch_database():
+                        await check_guard()
+                        if not execution.done() and await self._store.is_cancel_requested(job.ref):
+                            return TaskOutcome("cancelled", error_code="cancelled")
 
-            return execution.result()
-        finally:
-            await self._stop_execution(job, execution)
+                if execution.cancelled():
+                    return TaskOutcome("failed", error_code="executor_cancelled")
 
-    async def _cancel_requested(self, job: Job) -> bool:
-        async with asyncio.timeout(self._settings.guard_timeout):
-            return await self._store.is_cancel_requested(job.ref)
+                return execution.result()
+            finally:
+                await self._stop_execution(job, execution)
 
     async def _authorized(self, job: Job) -> bool:
         scope = job.scope
@@ -155,9 +204,7 @@ class Worker:
         ):
             return False
 
-        async with asyncio.timeout(self._settings.guard_timeout):
-            conversation = await self._store.get_conversation(actor, scope.conversation)
-
+        conversation = await self._store.get_conversation(actor, scope.conversation)
         return conversation is not None and (conversation.workspace_id, conversation.target_os) == (
             scope.workspace,
             scope.target_os,
@@ -171,7 +218,7 @@ class Worker:
         try:
             async with budget:
                 outcome = await self._invoke(job, deadline)
-        except Error:
+        except Error, StoreUnavailableError:
             # Database errors can obscure whether the journal was updated. Stop the worker.
             raise
         except TurnError as exc:
@@ -209,27 +256,41 @@ class Worker:
         return TaskOutcome("completed", final_text=final_text, output=output)
 
     async def _stop_execution(self, job: Job, execution: asyncio.Task[TaskOutcome]) -> None:
-        # A deadline may already have cancelled the task and started its cleanup.
-        if not execution.done() and not execution.cancelling():
-            execution.cancel()
-
         interrupted = False
-        grace: float | None = self._settings.shutdown_grace
-        while not execution.done():
-            try:
-                _, pending = await asyncio.wait({execution}, timeout=grace)
-            except asyncio.CancelledError:
-                interrupted = True
-            else:
-                if pending:
-                    _log.warning("task_cleanup_delayed", extra={"task_id": job.ref.id})
-                    grace = None
+        if not execution.done():
+            grace = self._settings.shutdown_grace
+            loop = asyncio.get_running_loop()
+            limit: float | None = loop.time() + grace
+            with self._watch(grace):
+                # The deadline may already have cancelled the executor and started cleanup.
+                if not execution.cancelling():
+                    execution.cancel()
+
+                while not execution.done():
+                    try:
+                        await asyncio.wait({execution}, timeout=None if limit is None else max(0, limit - loop.time()))
+                    except asyncio.CancelledError:
+                        interrupted = True
+
+                    if not execution.done() and limit is not None and loop.time() >= limit:
+                        _log.warning("task_cleanup_delayed", extra={"task_id": job.ref.id})
+                        # Without a process watchdog, keep the guard until the executor exits.
+                        limit = None
 
         if not execution.cancelled():
-            execution.exception()
+            # A journal write can fail during cleanup. Do not mask that failure with
+            # a cancellation/deadline outcome and then claim another job.
+            execution.result()
 
         if interrupted:
             raise asyncio.CancelledError
+
+    def _watch(self, seconds: float) -> AbstractContextManager[None]:
+        return nullcontext() if self._watchdog is None else self._watchdog(seconds)
+
+    def _watch_database(self) -> AbstractContextManager[None]:
+        # A driver timeout can still leave rollback or connection cleanup in progress.
+        return self._watch(self._settings.guard_timeout + self._settings.shutdown_grace)
 
 
 def _final_text(output: TurnOutput, submitted_text: str) -> str | None:

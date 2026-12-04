@@ -24,6 +24,18 @@ Create a restricted virtual key in LiteLLM and put it in `.env`. Configure `assi
 Set `ASSISTANT_DATABASE_URL` in the environment or `.env` and run `mise run migrate` to apply the application schema.
 `mise run down` stops services. DB initialization runs only on a fresh volume.
 
+## Sandbox image
+
+The sandbox runner (`src/assistant/sandbox.py`) uses the local Docker CLI to run temporary, isolated Linux containers for `file_tree`, `file_read`, and `file_replace` against an operator-configured workspace directory.
+
+Build the sandbox image once (or after modifying `deploy/sandbox/`):
+
+```sh
+mise run sandbox-build
+```
+
+The image (`barmaley-sandbox:latest`) includes Python 3.14, Bash, PowerShell 7+, basic Linux utilities, and the trusted file helper (`/opt/sandbox/fs_helper.py`). Containers run without network access, as a non-root user, with a read-only root filesystem, dropped capabilities, bounded CPU/memory/PIDs/tmpfs/output, and mount only the configured workspace (read-only for `file_tree`/`file_read`, writable for `file_replace`).
+
 ## Interactive CLI and daemon
 
 Configure one trusted owner (`ASSISTANT_OWNER_ID`) and one workspace (`ASSISTANT_WORKSPACE_ID`).

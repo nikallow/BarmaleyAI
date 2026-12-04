@@ -21,6 +21,97 @@ Copy `.env.example` and `deploy/.env.example` to `.env` and `deploy/.env`. Fill 
 
 Create a restricted virtual key in LiteLLM and put it in `.env`. Configure `assistant-embedding` separately when an embedding endpoint is available.
 
-`mise run migrate` applies migrations; `mise run down` stops services. DB initialization runs only on a fresh volume.
+Set `ASSISTANT_DATABASE_URL` in the environment or `.env` and run `mise run migrate` to apply the application schema.
+`mise run down` stops services. DB initialization runs only on a fresh volume.
+
+## Interactive CLI and daemon
+
+Configure one trusted owner (`ASSISTANT_OWNER_ID`) and one workspace (`ASSISTANT_WORKSPACE_ID`).
+Set `ASSISTANT_TARGET_OS` to `linux` or `windows` and set `ASSISTANT_POLICY_VERSION` and
+`ASSISTANT_WORKSPACE_VERSION` to match the trusted policy and workspace configuration. Set
+`ASSISTANT_ALLOWED_GRANTS` only for permissions the owner is authorized to use. It accepts a
+comma-separated list and defaults to no grants. Use the same settings in both terminals.
+
+The daemon and client own separate connections to the same database. Start them in separate terminals after migrating.
+
+```sh
+# Terminal 1
+uv run --env-file .env assistant serve
+
+# Terminal 2
+uv run --env-file .env assistant chat
+```
+
+Normal `serve` exits before touching the queue until Part A supplies the real executors in
+`src/assistant/main.py`. Use the isolated demo below to exercise the runtime today.
+`uv run assistant --help` works without runtime settings or a database.
+
+### Isolated demo
+
+The demo needs only PostgreSQL. Copy the application and deploy environment templates if you have not already.
+Set the three database passwords in `deploy/.env`. Compose also requires nonempty LiteLLM and upstream values
+when it reads the file. For a PostgreSQL-only run, keep the example upstream URL and model and use placeholder
+values for `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY`, and `UPSTREAM_CHAT_API_KEY`. No working LLM credentials
+are required.
+
+```sh
+docker compose --env-file deploy/.env -f deploy/compose.yaml up -d --wait postgres
+```
+
+Create a separate, disposable PostgreSQL database with a name ending in `_demo` and enable pgvector in it.
+An administrator can run these commands once after PostgreSQL is healthy.
+
+```sh
+docker compose --env-file deploy/.env -f deploy/compose.yaml exec -T postgres \
+  psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE assistant_demo OWNER assistant'
+docker compose --env-file deploy/.env -f deploy/compose.yaml exec -T postgres \
+  psql -U postgres -d assistant_demo -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION vector'
+```
+
+Set `ASSISTANT_DEMO_DATABASE_URL` in `.env` to the connection string for that database. Keep its explicit database
+name distinct from the database used by `ASSISTANT_DATABASE_URL`. Apply the migrations to the demo database, then
+start the demo daemon and client in separate terminals.
+
+```sh
+dbmate -e ASSISTANT_DEMO_DATABASE_URL -d migrations --no-dump-schema migrate --strict
+
+# Terminal 1
+uv run --env-file .env assistant serve --demo
+
+# Terminal 2
+uv run --env-file .env assistant chat --demo
+```
+
+Demo turns return a visibly marked echo. Demo mode grants no permissions and disables confirmation and external execution.
+Both modes check the name of the connected database. The application leaves database creation and removal to the operator.
+
+### Commands
+
+| Command | Action |
+|---|---|
+| `/new [title]` | Create and select a conversation. |
+| `/list` | List conversations with their IDs. |
+| `/use <conversation_id>` | Select or resume a conversation. |
+| `/history` | Display messages and application events in sequence. |
+| `/status <task_id>` | Display a task's current status and any final result. |
+| `/cancel <task_id>` | Request cancellation. |
+| `/confirm <proposal_id>` | View the stored preview and arguments, then type `yes` to approve. Unavailable in demo mode. |
+| `/help` | Show available commands. |
+| `/exit` | Close the client. EOF also closes it. |
+
+Enter ordinary text to submit a turn in the selected conversation. The CLI prints the task ID before waiting.
+Ctrl+C while waiting returns to the prompt and the task continues. Use `/cancel` to request cancellation and
+`/status` to inspect the outcome. Closing the client leaves submitted tasks in the queue or running.
+Completed external actions remain in effect after failed or cancelled tasks. Check the outcome of an uncertain action
+before repeating it.
+
+On Linux, SIGINT and SIGTERM ask the daemon to stop claiming jobs and clean up its active execution. If cleanup
+exceeds the grace period, the watchdog terminates the process so startup recovery can resolve the interrupted task.
+The watchdog also bounds advisory lock acquisition and cleanup, and execution cleanup after cancellation or deadline expiry.
+A second signal terminates the daemon immediately.
+
+The pool waits up to five seconds for a connection. PostgreSQL applies a separate three-second timeout to each
+statement. If the daemon cannot establish the durable outcome of a database operation, it stops processing the queue.
+The daemon writes JSON logs to stderr. The client writes conversation output to stdout.
 
 `src/assistant/` — application; `deploy/` — infrastructure; `migrations/` — SQL; `tests/` — tests.

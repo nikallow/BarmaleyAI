@@ -41,4 +41,5 @@ files = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra --strict-config --strict-markers"
+addopts = "-ra --strict-config --strict-markers -m 'not integration'"
+markers = ["integration: requires a disposable PostgreSQL database"]

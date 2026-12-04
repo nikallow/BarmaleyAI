@@ -41,4 +41,4 @@ run = "docker compose --env-file deploy/.env -f deploy/compose.yaml down"
 
 [tasks.migrate]
 description = "Apply application SQL migrations"
-run = "dbmate -e ASSISTANT_DATABASE_URL --no-dump-schema up"
+run = "dbmate -e ASSISTANT_DATABASE_URL -d migrations --no-dump-schema migrate --strict"

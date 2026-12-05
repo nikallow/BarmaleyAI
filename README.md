@@ -45,6 +45,34 @@ mise run sandbox-build
 uv run pytest -m docker -v
 ```
 
+## Isolated MCP runtime
+
+The MCP launch runtime (`src/assistant/mcp_runtime.py`) provides `ServerProfile`, `MCPLaunchSpec`, `MCPRuntime`, and `DockerMCPRuntime` for running the trusted Everything MCP server over stdio inside a single-use isolated Docker container. It requires a local `unix://` Docker daemon and the official Python MCP SDK v2 (`mcp>=2,<3`, locked in `uv.lock`).
+
+Prepare the verified Everything image explicitly before startup (no runtime image auto-pull; a missing image or MCP incompatibility disables MCP only without affecting unrelated assistant features or falling back to host Node/npx):
+
+```sh
+docker pull mcp/everything@sha256:330885a0c4b2eed6f0cd3aae0f0b37152ccdf2852e2f6af6d616a5d5c1e9817d
+docker tag mcp/everything@sha256:330885a0c4b2eed6f0cd3aae0f0b37152ccdf2852e2f6af6d616a5d5c1e9817d mcp/everything:latest
+docker image inspect --format '{{.Id}}' mcp/everything:latest
+```
+
+Configure the local image reference via `ASSISTANT_MCP_IMAGE` (default `mcp/everything:latest`, or the pinned digest directly). At startup, `DockerMCPRuntime.verify_ready()` resolves and pins the local `unix://` Docker socket, resolves the image reference to its immutable local `sha256:...` ID, rejects images that declare Docker `VOLUME`s, checks for leftover `barmaley-mcp-*` containers, and stores the approved `ServerProfile` (`allowed_tools=frozenset({"echo"})`).
+
+Each session uses `async with runtime.prepare(profile, deadline=...) as spec:` with the startup-approved profile. `prepare()` runs `docker create` explicitly against the pinned local socket (with `barmaley-mcp-` naming, `--network=none`, explicit non-root `--user=1000:1000` required because `mcp/everything` has empty image `USER`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, sandbox CPU/memory/PIDs/tmpfs/shm limits, empty proxy overrides, `--pull=never`, `--no-healthcheck`, `--interactive`, `--init`, no TTY, and no mounts or secrets), then yields `docker --host=<socket> start --attach --interactive <name>` and the pinned sanitized env under `asyncio.timeout_at(effective_deadline)`. Open the official v2 `mcp.Client` over `stdio_client(StdioServerParameters(command=spec.argv[0], args=list(spec.argv[1:]), env=spec.env), errlog=...)` (passing `errlog` keeps container stderr separate from daemon JSON logs). For tool calls, use the single-attempt `client.session.call_tool(...)` API (default `allow_input_required=False`, `allow_claimed=False`) rather than high-level `Client.call_tool()`, so modern `2026-07-28` servers cannot trigger silent relist/resend on `HEADER_MISMATCH` or multi-round `InputRequiredResult` flows without adapter validation. Always close the SDK client before exiting `prepare()`, which runs bounded container cleanup outside the operation deadline on the same pinned socket and blocks further MCP launches if creation or removal cannot be confirmed.
+
+Known SDK limitation: in `mcp==2.3.0`, `stdio_client` buffers newline-delimited stdout frames in memory until `\n` before JSON parsing and does not expose a pre-decode byte limit. For MVP this is mitigated by allowing only the startup-approved Everything image, container resource caps, and operation deadlines; arbitrary MCP servers are not supported.
+
+Reproduce the real Docker MCP smoke test (protocol negotiation, tool discovery, real `echo` call, isolation inspection, active-call timeout/cancellation, startup interruption, and unconfirmed-cleanup blocking):
+
+```sh
+docker pull mcp/everything@sha256:330885a0c4b2eed6f0cd3aae0f0b37152ccdf2852e2f6af6d616a5d5c1e9817d
+docker tag mcp/everything@sha256:330885a0c4b2eed6f0cd3aae0f0b37152ccdf2852e2f6af6d616a5d5c1e9817d mcp/everything:latest
+uv run pytest tests/integration/test_mcp_docker.py -m docker -v --junitxml=/tmp/mcp-smoke.xml
+```
+
+Part A integration status: only the isolated MCP runtime and SDK smoke boundary are implemented and verified on this branch. Agent-level MCP adapter wiring, tool registration, schema fingerprinting, and dispatcher integration remain pending Part A publication.
+
 ## Interactive CLI and daemon
 
 Configure one trusted owner (`ASSISTANT_OWNER_ID`) and one workspace (`ASSISTANT_WORKSPACE_ID`).

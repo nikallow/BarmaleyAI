@@ -48,7 +48,7 @@ _SANDBOX_OPERATIONS = frozenset({"shell_run", "file_tree", "file_read", "file_re
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _VERSION_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
-_PROXY_ENV_VARS = (
+PROXY_ENV_VARS = (
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "FTP_PROXY",
@@ -826,7 +826,7 @@ async def _kill_and_reap(proc: asyncio.subprocess.Process, *, timeout: float = R
                     await proc.wait()
 
 
-async def _run_bounded_docker_command(
+async def run_bounded_docker_command(
     argv: list[str],
     *,
     deadline: float,
@@ -897,7 +897,7 @@ async def _run_bounded_docker_command(
 async def _remove_container_once(
     docker_bin: str, container_name: str, cleanup_deadline: float, env: Mapping[str, str]
 ) -> tuple[bool, str]:
-    rc, stdout_text, stderr_text, timed_out = await _run_bounded_docker_command(
+    rc, stdout_text, stderr_text, timed_out = await run_bounded_docker_command(
         [docker_bin, "rm", "--force", "--volumes", container_name],
         deadline=cleanup_deadline,
         env=env,
@@ -912,7 +912,7 @@ async def _remove_container_once(
 async def _container_is_absent(
     docker_bin: str, container_name: str, cleanup_deadline: float, env: Mapping[str, str]
 ) -> bool:
-    rc, _, stderr_text, timed_out = await _run_bounded_docker_command(
+    rc, _, stderr_text, timed_out = await run_bounded_docker_command(
         [docker_bin, "inspect", "--type=container", "--format", "{{.Id}}", container_name],
         deadline=cleanup_deadline,
         env=env,
@@ -940,12 +940,19 @@ async def cleanup_docker_container(
         await _kill_and_reap(proc, timeout=reap_budget)
 
     rm_reason = "Cleanup deadline expired."
-    for delay in (0.0, 0.1, 0.25, 0.5):
+    delays = (0.0, 0.1, 0.25, 0.5)
+    attempt = 0
+
+    while True:
         remaining = cleanup_deadline - loop.time()
         if remaining <= 0:
             break
+        delay = delays[min(attempt, len(delays) - 1)]
+        attempt += 1
         if delay:
             await asyncio.sleep(min(delay, remaining))
+            if loop.time() >= cleanup_deadline:
+                break
 
         removed, rm_reason = await _remove_container_once(docker_bin, container_name, cleanup_deadline, safe_env)
         if removed:
@@ -1036,7 +1043,7 @@ class DockerSandboxRunner:
             raise SandboxUnavailableError(env_err or "Docker client environment is invalid.")
 
         if not docker_env.get("DOCKER_HOST"):
-            ctx_rc, ctx_out, ctx_err, ctx_to = await _run_bounded_docker_command(
+            ctx_rc, ctx_out, ctx_err, ctx_to = await run_bounded_docker_command(
                 [self._docker_bin, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
                 deadline=effective_deadline,
                 env=docker_env,
@@ -1047,7 +1054,7 @@ class DockerSandboxRunner:
             if not endpoint.startswith("unix://"):
                 raise SandboxUnavailableError(f"Only local unix:// Docker daemon is permitted (got {endpoint!r}).")
 
-        img_rc, img_out, img_err, img_to = await _run_bounded_docker_command(
+        img_rc, img_out, img_err, img_to = await run_bounded_docker_command(
             [self._docker_bin, "image", "inspect", "--format", "{{.Id}}", self._image],
             deadline=effective_deadline,
             env=docker_env,
@@ -1058,7 +1065,7 @@ class DockerSandboxRunner:
             )
         image_id = img_out.strip()
 
-        ps_rc, ps_out, ps_err, ps_to = await _run_bounded_docker_command(
+        ps_rc, ps_out, ps_err, ps_to = await run_bounded_docker_command(
             [self._docker_bin, "ps", "--all", "--filter", f"label={SANDBOX_LABEL}", "--format", "{{.Names}}"],
             deadline=effective_deadline,
             env=docker_env,
@@ -1147,7 +1154,7 @@ class DockerSandboxRunner:
         effective_deadline = min(deadline, loop.time() + self._operation_timeout)
 
         if non_default_ctx is not None:
-            ctx_rc, ctx_out, ctx_err, ctx_to = await _run_bounded_docker_command(
+            ctx_rc, ctx_out, ctx_err, ctx_to = await run_bounded_docker_command(
                 [self._docker_bin, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
                 deadline=effective_deadline,
                 env=docker_env,
@@ -1287,7 +1294,7 @@ class DockerSandboxRunner:
         diagnostic = ""
 
         try:
-            create_rc, _, create_err, create_timed_out = await _run_bounded_docker_command(
+            create_rc, _, create_err, create_timed_out = await run_bounded_docker_command(
                 create_cmd, deadline=effective_deadline, env=docker_env
             )
             if create_timed_out:
@@ -1344,7 +1351,7 @@ class DockerSandboxRunner:
 
                 if not limit_event.is_set():
                     inspect_deadline = min(effective_deadline, loop.time() + INSPECT_TIMEOUT_SECONDS)
-                    inspect_rc, inspect_out, inspect_err, inspect_timed_out = await _run_bounded_docker_command(
+                    inspect_rc, inspect_out, inspect_err, inspect_timed_out = await run_bounded_docker_command(
                         [
                             self._docker_bin,
                             "inspect",
@@ -1512,7 +1519,7 @@ class DockerSandboxRunner:
             "TMPDIR=/tmp",
         ]
 
-        for proxy_var in _PROXY_ENV_VARS:
+        for proxy_var in PROXY_ENV_VARS:
             cmd.extend(["-e", f"{proxy_var}="])
 
         if operation == "shell_run" and self._shell == "pwsh":

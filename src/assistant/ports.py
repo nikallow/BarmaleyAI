@@ -7,6 +7,7 @@ from typing import Literal, Protocol
 from .types import (
     Actor,
     ApprovedEffect,
+    AssistantTurn,
     Channel,
     Conversation,
     ConversationItem,
@@ -22,6 +23,7 @@ from .types import (
     MemoryVisibility,
     MessageRecord,
     MessageRef,
+    Obj,
     Proposal,
     RunResult,
     RunSpec,
@@ -34,6 +36,8 @@ from .types import (
     TaskStatus,
     TaskView,
     TerminalStatus,
+    ToolCall,
+    ToolResult,
     TurnOutput,
 )
 
@@ -67,6 +71,27 @@ class StoreUnavailableError(RuntimeError):
                 "database_error": "Database operation failed.",
             }[reason]
         )
+
+
+class ChatGateway(Protocol):
+    async def complete(
+        self,
+        *,
+        messages: list[Obj],
+        tools: list[Obj],
+        model: str,
+        max_output: int,
+    ) -> AssistantTurn: ...
+
+
+class Dispatcher(Protocol):
+    def schemas(self, scope: Scope) -> list[Obj]: ...
+
+    async def invoke(self, scope: Scope, call: ToolCall, *, deadline: float) -> ToolResult: ...
+
+
+class ContextProvider(Protocol):
+    async def prepare(self, scope: Scope, text: str, *, deadline: float) -> tuple[Obj, ...]: ...
 
 
 class WorkerGuardError(RuntimeError):

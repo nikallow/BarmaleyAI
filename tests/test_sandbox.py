@@ -36,7 +36,7 @@ from assistant.types import RunResult, RunSpec, Scope
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _FS_HELPER_PATH = _REPO_ROOT / "deploy" / "sandbox" / "fs_helper.py"
-_PWSH_HELPER_PATH = _REPO_ROOT / "deploy" / "sandbox" / "pwsh_helper.py"
+_SHELL_HELPER_PATH = _REPO_ROOT / "deploy" / "sandbox" / "pwsh_helper.py"
 
 
 def _load_module(name: str, path: Path) -> ModuleType:
@@ -237,7 +237,8 @@ def test_fs_helper_tree_read_replace_and_security_checks(tmp_path: Path, monkeyp
     assert stat.S_IMODE(note.stat().st_mode) == 0o640
 
 
-def test_pwsh_helper_validation() -> None:
+@pytest.mark.parametrize("profile", ["bash", "pwsh"])
+def test_shell_helper_validation(profile: str) -> None:
     for bad_input, expected in (
         (b"   \n\t ", "must not be blank"),
         (b"echo '\0'", "NUL"),
@@ -245,7 +246,7 @@ def test_pwsh_helper_validation() -> None:
         (b"x" * (MAX_SCRIPT_BYTES + 1), "exceeds maximum size"),
     ):
         proc = subprocess.run(
-            [sys.executable, str(_PWSH_HELPER_PATH)],
+            [sys.executable, str(_SHELL_HELPER_PATH), profile],
             input=bad_input,
             capture_output=True,
             check=False,
@@ -288,6 +289,12 @@ def test_schemas_payload_validation_and_result_interpretation() -> None:
     assert sh_125.status == "failed"
     assert sh_125.content["code"] == "nonzero_exit"
     assert sh_125.content["exit_code"] == 125
+
+    resource = RunResult("linux", "limit", None, "", "Container exceeded memory limit (OOMKilled).")
+    assert interpret_sandbox_result("shell_run", resource).content["code"] == "resource_limit"
+    write_resource = interpret_sandbox_result("file_replace", resource)
+    assert write_resource.content["code"] == "resource_limit"
+    assert write_resource.effect_uncertain
 
     # file_replace pre-rename error vs uncertain errors.
     rep_mismatch = interpret_sandbox_result(
@@ -410,7 +417,7 @@ if cmd == "inspect":
         sys.stdout.write(STATE.get("context_host", "unix:///var/run/docker.sock\\n"))
         raise SystemExit(0)
     if STATE.get("inspect_state_mode") == "absent":
-        sys.stderr.write("error: no such object: " + args[-1] + "\\n")
+        sys.stderr.write("Error response from daemon: No such container: " + args[-1] + "\\n")
         raise SystemExit(1)
     if STATE.get("inspect_state_mode") == "daemon_error":
         sys.stderr.write("Cannot connect to the Docker daemon\\n")
@@ -418,6 +425,8 @@ if cmd == "inspect":
     if STATE.get("inspect_state_mode") == "present":
         sys.stdout.write("cid-123\\n")
         raise SystemExit(0)
+    if "state_inspect_delay" in STATE and "{{{{json .State}}}}" in args:
+        time.sleep(STATE["state_inspect_delay"])
     state_obj = STATE.get("state", {{
         "Status": "exited",
         "Running": False,
@@ -490,6 +499,7 @@ def test_runner_flags_env_exit125_combined_limit_and_state_mapping(
     assert any("bind-propagation=rprivate,bind-recursive=readonly" in a for a in argv)
     assert "HTTP_PROXY=" in argv and "http_proxy=" in argv
     assert "LITELLM_API_KEY" not in create_call["env"]
+    assert argv[-4:] == ["python3", "-I", "/opt/sandbox/pwsh_helper.py", "bash"]
 
     # Combined output cap limits total stdout + stderr <= max_output_bytes.
     fake_docker2, _ = _write_fake_docker(tmp_path, {"flood_bytes": 1000})
@@ -584,7 +594,17 @@ def test_runner_cleanup_blocking_temp_safety_cancel_and_verify_ready(
         )
         return r1, r2
 
-    r1, r2 = asyncio.run(_run_blocked())
+    spawn = asyncio.create_subprocess_exec
+
+    async def _missing_start(*argv: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        if argv[1] == "start":
+            raise FileNotFoundError(argv[0])
+        return await spawn(*argv, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "create_subprocess_exec", _missing_start)
+        r1, r2 = asyncio.run(_run_blocked())
+
     assert r1.outcome == "runner_error"
     assert r1.exit_code is None
     assert runner_blk.is_blocked is True
@@ -622,3 +642,74 @@ def test_runner_cleanup_blocking_temp_safety_cancel_and_verify_ready(
         runner_cancel.execute(_make_scope(target_os="windows"), RunSpec("file_tree", {}), deadline=10_000_000.0)
     )
     assert res_win.outcome == "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("create_stderr", "rm_fail", "expected"),
+    [
+        ("Error response from daemon: No such image: barmaley-missing", True, "unavailable"),
+        ("Error response from daemon: No such image: barmaley-missing", False, "unavailable"),
+        ("unexpected EOF", False, "unavailable"),
+        ("unexpected EOF", True, "runner_error"),
+    ],
+)
+def test_failed_create_reconciles_container(tmp_path: Path, create_stderr: str, rm_fail: bool, expected: str) -> None:
+    fake_docker, log = _write_fake_docker(
+        tmp_path, {"create_rc": 1, "create_stderr": create_stderr, "rm_fail": rm_fail, "inspect_state_mode": "absent"}
+    )
+    runner = DockerSandboxRunner({"ws-1": tmp_path}, docker_bin=str(fake_docker), cleanup_budget=0.4)
+
+    async def _run() -> RunResult:
+        return await runner.execute(
+            _make_scope(), RunSpec("shell_run", {"script": "echo hi"}), deadline=asyncio.get_running_loop().time() + 5
+        )
+
+    result = asyncio.run(_run())
+
+    calls = [json.loads(line)["argv"][0] for line in log.read_text(encoding="utf-8").splitlines()]
+    assert "rm" in calls and "start" not in calls
+    assert result.outcome == expected
+    assert runner.is_blocked == (expected == "runner_error")
+
+
+def test_cancel_create_blocks_when_removal_cannot_be_confirmed(tmp_path: Path) -> None:
+    fake_docker, log = _write_fake_docker(
+        tmp_path, {"create_delay": 10, "rm_fail": True, "inspect_state_mode": "absent"}
+    )
+    runner = DockerSandboxRunner({"ws-1": tmp_path}, docker_bin=str(fake_docker), cleanup_budget=0.4)
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        task = asyncio.create_task(
+            runner.execute(_make_scope(), RunSpec("shell_run", {"script": "echo hi"}), deadline=loop.time() + 5)
+        )
+        async with asyncio.timeout(2):
+            while not log.exists():
+                await asyncio.sleep(0.01)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run())
+
+    assert runner.is_blocked
+
+
+def test_state_inspect_respects_operation_deadline(tmp_path: Path) -> None:
+    fake_docker, log = _write_fake_docker(tmp_path, {"state_inspect_delay": 5})
+    runner = DockerSandboxRunner({"ws-1": tmp_path}, docker_bin=str(fake_docker))
+
+    async def _run() -> tuple[RunResult, float]:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        result = await runner.execute(_make_scope(), RunSpec("shell_run", {"script": "echo hi"}), deadline=started + 1)
+        return result, loop.time() - started
+
+    result, elapsed = asyncio.run(_run())
+
+    calls = [json.loads(line)["argv"][0] for line in log.read_text(encoding="utf-8").splitlines()]
+    assert calls == ["create", "start", "inspect", "rm"]
+    assert result.outcome == "timeout"
+    assert elapsed < 1.7
+    assert not runner.is_blocked

@@ -3,7 +3,6 @@ import sys
 import tempfile
 
 MAX_SCRIPT_BYTES = 32_768
-PWSH_BIN = "/usr/local/bin/pwsh"
 
 
 def _fail(message: str) -> int:
@@ -13,53 +12,40 @@ def _fail(message: str) -> int:
 
 
 def main() -> int:
+    if sys.argv[1:] == ["bash"]:
+        command = ["/bin/bash", "--noprofile", "--norc"]
+        suffix = ".sh"
+    elif sys.argv[1:] == ["pwsh"]:
+        command = ["/usr/local/bin/pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File"]
+        suffix = ".ps1"
+    else:
+        return _fail("Expected a configured shell profile: bash or pwsh.")
+
     raw = sys.stdin.buffer.read(MAX_SCRIPT_BYTES + 1)
     if len(raw) > MAX_SCRIPT_BYTES:
-        return _fail(f"PowerShell script exceeds maximum size of {MAX_SCRIPT_BYTES} bytes.")
+        return _fail(f"Shell script exceeds maximum size of {MAX_SCRIPT_BYTES} bytes.")
 
     try:
         script = raw.decode("utf-8")
     except UnicodeDecodeError:
-        return _fail("PowerShell script must be valid UTF-8.")
+        return _fail("Shell script must be valid UTF-8.")
 
     if not script.strip():
-        return _fail("PowerShell script must not be blank.")
+        return _fail("Shell script must not be blank.")
     if "\0" in script:
-        return _fail("PowerShell script must not contain NUL bytes.")
+        return _fail("Shell script must not contain NUL bytes.")
 
-    fd = -1
-    script_path: str | None = None
     try:
-        fd, script_path = tempfile.mkstemp(prefix="barmaley_ps_", suffix=".ps1", dir="/tmp")
-        os.fchmod(fd, 0o600)
-        encoded = script.encode("utf-8")
-        view = memoryview(encoded)
-        written = 0
-        while written < len(view):
-            written += os.write(fd, view[written:])
-        os.close(fd)
-        fd = -1
+        # A successful exec leaves the private script on the container's temporary filesystem.
+        with tempfile.NamedTemporaryFile(suffix=suffix, dir="/tmp", delete_on_close=False) as script_file:
+            script_file.write(raw)
+            script_file.close()
 
-        devnull_fd = os.open(os.devnull, os.O_RDONLY)
-        try:
-            os.dup2(devnull_fd, 0)
-        finally:
-            if devnull_fd != 0:
-                os.close(devnull_fd)
-
-        os.execv(PWSH_BIN, [PWSH_BIN, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", script_path])
+            with open(os.devnull, "rb") as stdin:
+                os.dup2(stdin.fileno(), 0)
+            os.execv(command[0], [*command, script_file.name])
     except OSError as exc:
-        if fd != -1:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if script_path is not None:
-            try:
-                os.unlink(script_path)
-            except OSError:
-                pass
-        return _fail(f"Failed to execute PowerShell: {exc.strerror or exc}")
+        return _fail(f"Failed to execute shell: {exc.strerror or exc}")
 
 
 if __name__ == "__main__":

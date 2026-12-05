@@ -1,6 +1,6 @@
 # BarmaleyAI
 
-Personal AI assistant. Python 3.14, uv, PostgreSQL, LiteLLM, Podman.
+Personal AI assistant. Python 3.14, uv, PostgreSQL, LiteLLM, Docker.
 
 ## Development
 
@@ -34,7 +34,7 @@ Build the sandbox image once (or after modifying `deploy/sandbox/`):
 mise run sandbox-build
 ```
 
-The image (`barmaley-sandbox:latest`, configurable via `ASSISTANT_SANDBOX_IMAGE`) includes Python 3.14, Bash, PowerShell 7+, basic Linux utilities, the trusted file helper (`/opt/sandbox/fs_helper.py`), and the PowerShell entrypoint (`/opt/sandbox/pwsh_helper.py`). Select the active shell profile at daemon startup via `ASSISTANT_SHELL=bash` (default) or `ASSISTANT_SHELL=pwsh`; restart the daemon after switching shells (and bump `ASSISTANT_WORKSPACE_VERSION`).
+The image (`barmaley-sandbox:latest`, configurable via `ASSISTANT_SANDBOX_IMAGE`) includes Python 3.14, Bash, PowerShell 7+, basic Linux utilities, the trusted file helper (`/opt/sandbox/fs_helper.py`), and a shared shell entrypoint (`/opt/sandbox/pwsh_helper.py`). Both shells read the script from a private file in the container's `/tmp` and receive `/dev/null` as stdin. Select the active shell profile at daemon startup via `ASSISTANT_SHELL=bash` (default) or `ASSISTANT_SHELL=pwsh`. Restart the daemon after switching shells and bump `ASSISTANT_WORKSPACE_VERSION`.
 
 Containers run without network access (`--network=none`), as the host non-root UID/GID (or `1000:1000` when invoked as root), with a read-only root filesystem, dropped capabilities, `no-new-privileges`, bounded CPU/memory/PIDs/tmpfs/shm/combined output (`256 KiB`), and empty proxy environment overrides. Only the configured workspace is mounted (read-only for `file_tree`, `file_read`, and `shell_run`; writable only for `file_replace`). On Fedora with SELinux enforcing, create a fresh dedicated directory owned by your host user outside the source checkout and home root; do not disable SELinux.
 

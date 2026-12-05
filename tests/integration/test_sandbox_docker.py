@@ -36,9 +36,13 @@ def _scope(workspace: str = "ws-it", *, target_os: str = "linux") -> Scope:
     )
 
 
-def _list_sbx_containers() -> list[str]:
+def _list_sbx_containers(*, running_only: bool = False) -> list[str]:
+    args = ["docker", "ps", "--filter", f"label={SANDBOX_LABEL}", "--format", "{{.Names}}"]
+    if not running_only:
+        args.append("--all")
+
     proc = subprocess.run(
-        ["docker", "ps", "--all", "--filter", f"label={SANDBOX_LABEL}", "--format", "{{.Names}}"],
+        args,
         capture_output=True,
         text=True,
         check=True,
@@ -174,7 +178,7 @@ def test_s05_s06_s07_s08_bash_and_pwsh_isolation(disposable_workspace: Path) -> 
             _scope(),
             RunSpec(
                 "shell_run",
-                {"script": "printf 'привет\\r\\n'; printf 'ошибка\\r\\n' >&2; exit 7"},
+                {"script": "IFS= read -r line && exit 99\nprintf 'привет\\r\\n'; printf 'ошибка\\r\\n' >&2; exit 7"},
             ),
             deadline=_deadline(),
         )
@@ -218,6 +222,7 @@ def test_s05_s06_s07_s08_bash_and_pwsh_isolation(disposable_workspace: Path) -> 
                 "shell_run",
                 {
                     "script": (
+                        "if ($null -ne [Console]::ReadLine()) { exit 99 }\n"
                         "Write-Output $PSVersionTable.PSVersion.Major\n"
                         "Write-Output $IsLinux\n"
                         "Write-Output 'привет-pwsh'\n"
@@ -259,8 +264,8 @@ def test_s09_s10_s11_s12_bounds_cancel_unavailable_and_cleanup_block(
     runner = DockerSandboxRunner({"ws-it": disposable_workspace}, operation_timeout=2.0)
 
     async def _run() -> None:
-        # S-09: timeout kills container and cleans up.
-        r_to = await runner.execute(_scope(), RunSpec("shell_run", {"script": "sleep 10"}), deadline=_deadline(10.0))
+        # S-09: the caller's shorter deadline kills the container and cleans up.
+        r_to = await runner.execute(_scope(), RunSpec("shell_run", {"script": "sleep 10"}), deadline=_deadline(1.0))
         assert r_to.outcome == "timeout"
         assert r_to.exit_code is None
 
@@ -274,11 +279,22 @@ def test_s09_s10_s11_s12_bounds_cancel_unavailable_and_cleanup_block(
         assert r_lim.truncated is True
         assert len(r_lim.stdout.encode("utf-8")) + len(r_lim.stderr.encode("utf-8")) <= MAX_OUTPUT_BYTES
 
+        r_oom = await runner.execute(
+            _scope(),
+            RunSpec("shell_run", {"script": "exec python3 -c 'bytearray(300 * 1024 * 1024)'"}),
+            deadline=_deadline(),
+        )
+        assert r_oom.outcome == "limit" and not r_oom.truncated
+        assert interpret_sandbox_result("shell_run", r_oom).content["code"] == "resource_limit"
+
         # S-10: cancellation propagates CancelledError after cleanup.
         task = asyncio.create_task(
             runner.execute(_scope(), RunSpec("shell_run", {"script": "sleep 10"}), deadline=_deadline(10.0))
         )
-        await asyncio.sleep(0.4)
+        async with asyncio.timeout(1.5):
+            while not await asyncio.to_thread(_list_sbx_containers, running_only=True):
+                await asyncio.sleep(0.02)
+
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -295,10 +311,12 @@ def test_s09_s10_s11_s12_bounds_cancel_unavailable_and_cleanup_block(
         )
         assert r_win.outcome == "unavailable" and r_win.exit_code is None
 
-        monkeypatch.setenv("DOCKER_HOST", "unix:///tmp/nonexistent-barmaley-docker.sock")
-        r_sock = await runner.execute(_scope(), RunSpec("shell_run", {"script": "echo hi"}), deadline=_deadline(10.0))
-        assert r_sock.outcome == "unavailable" and r_sock.exit_code is None
-        monkeypatch.delenv("DOCKER_HOST", raising=False)
+        with monkeypatch.context() as patch:
+            patch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'missing.sock'}")
+            r_sock = await runner.execute(_scope(), RunSpec("shell_run", {"script": "echo hi"}), deadline=_deadline())
+
+        assert r_sock.outcome == "runner_error" and r_sock.exit_code is None
+        assert runner.is_blocked
 
     asyncio.run(_run())
     assert _list_sbx_containers() == []
@@ -307,10 +325,14 @@ def test_s09_s10_s11_s12_bounds_cancel_unavailable_and_cleanup_block(
     real_docker = shutil.which("docker")
     assert real_docker is not None
     wrapper = tmp_path / "docker"
+    container_name = tmp_path / "container_name"
     wrapper.write_text(
         f"""#!/usr/bin/env python3
 import os, sys
+from pathlib import Path
 args = sys.argv[1:]
+if args[0] == "create":
+    Path({str(container_name)!r}).write_text(next(arg.removeprefix("--name=") for arg in args if arg.startswith("--name=")))
 if args and args[0] in ("rm",):
     sys.stderr.write("simulated cleanup failure\\n")
     raise SystemExit(1)
@@ -342,7 +364,8 @@ os.execv({real_docker!r}, [{real_docker!r}, *args])
         assert r_blk2.outcome == "unavailable"
         assert r_blk2.exit_code is None
     finally:
-        for leftover in _list_sbx_containers():
+        if container_name.exists():
+            leftover = container_name.read_text(encoding="utf-8")
             subprocess.run([real_docker, "rm", "--force", "--volumes", leftover], check=False, capture_output=True)
 
     assert _list_sbx_containers() == []

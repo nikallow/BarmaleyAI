@@ -25,8 +25,7 @@ CONTAINER_WORKSPACE = "/workspace"
 CONTAINER_NAME_PREFIX = "barmaley-sbx-"
 SANDBOX_LABEL = "barmaley.sandbox=true"
 HELPER_PATH = "/opt/sandbox/fs_helper.py"
-PWSH_HELPER_PATH = "/opt/sandbox/pwsh_helper.py"
-PWSH_BIN = "/usr/local/bin/pwsh"
+SHELL_HELPER_PATH = "/opt/sandbox/pwsh_helper.py"
 
 CPU_LIMIT = "1"
 MEMORY_LIMIT = "256m"
@@ -45,7 +44,6 @@ INSPECT_TIMEOUT_SECONDS = 2.0
 REAP_TIMEOUT_SECONDS = 1.0
 
 _DOCKER_DIAG_MAX_BYTES = 64 * 1024
-_FILE_OPERATIONS = frozenset({"file_tree", "file_read", "file_replace"})
 _SANDBOX_OPERATIONS = frozenset({"shell_run", "file_tree", "file_read", "file_replace"})
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _VERSION_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -495,8 +493,10 @@ def interpret_sandbox_result(operation: SandboxOperation, result: RunResult) -> 
                 status="limit",
                 content={
                     **base,
-                    "code": "output_limit" if result.truncated else "input_limit",
-                    "message": result.stderr or "Command exceeded resource limit.",
+                    "code": "output_limit" if result.truncated else "resource_limit",
+                    "message": "Command exceeded output limit."
+                    if result.truncated
+                    else "Command exceeded resource limit.",
                 },
                 truncated=result.truncated,
             )
@@ -530,8 +530,8 @@ def interpret_sandbox_result(operation: SandboxOperation, result: RunResult) -> 
         return InterpretedSandboxResult(
             status="limit",
             content={
-                "code": "output_limit" if result.truncated else "input_limit",
-                "message": (result.stderr or "Sandbox output exceeded limit.")[:2048],
+                "code": "output_limit" if result.truncated else "resource_limit",
+                "message": (result.stderr or "Sandbox operation exceeded a limit.")[:2048],
             },
             truncated=result.truncated,
             effect_uncertain=uncertain_on_write,
@@ -886,17 +886,12 @@ async def _run_bounded_docker_command(
         timed_out = True
     finally:
         if proc.returncode is None:
-            reap_budget = min(REAP_TIMEOUT_SECONDS, max(0.2, deadline - loop.time()))
+            reap_budget = min(REAP_TIMEOUT_SECONDS, max(0.0, deadline - loop.time()))
             await _kill_and_reap(proc, timeout=reap_budget)
 
     stdout_text = stdout_buf.decode("utf-8", errors="replace").replace("\r\n", "\n")
     stderr_text = stderr_buf.decode("utf-8", errors="replace").replace("\r\n", "\n")
     return returncode, stdout_text, stderr_text, timed_out
-
-
-def _is_absent_inspect_stderr(stderr_text: str) -> bool:
-    lower = stderr_text.lower()
-    return "no such object" in lower or "no such container" in lower
 
 
 async def _remove_container_once(
@@ -914,21 +909,16 @@ async def _remove_container_once(
     return False, stderr_text.strip() or f"docker rm exited with {rc}"
 
 
-async def _inspect_container_presence(
+async def _container_is_absent(
     docker_bin: str, container_name: str, cleanup_deadline: float, env: Mapping[str, str]
-) -> Literal["absent", "present", "unknown"]:
-    rc, stdout_text, stderr_text, timed_out = await _run_bounded_docker_command(
-        [docker_bin, "inspect", "--format", "{{.Id}}", container_name],
+) -> bool:
+    rc, _, stderr_text, timed_out = await _run_bounded_docker_command(
+        [docker_bin, "inspect", "--type=container", "--format", "{{.Id}}", container_name],
         deadline=cleanup_deadline,
         env=env,
     )
-    if timed_out or rc is None:
-        return "unknown"
-    if rc == 0 and bool(stdout_text.strip()):
-        return "present"
-    if rc != 0 and _is_absent_inspect_stderr(stderr_text):
-        return "absent"
-    return "unknown"
+    message = stderr_text.strip().removeprefix("Error response from daemon: ").removeprefix("Error: ")
+    return not timed_out and rc == 1 and message == f"No such container: {container_name}"
 
 
 async def cleanup_docker_container(
@@ -949,50 +939,28 @@ async def cleanup_docker_container(
         reap_budget = min(REAP_TIMEOUT_SECONDS, max(0.0, cleanup_deadline - loop.time()))
         await _kill_and_reap(proc, timeout=reap_budget)
 
-    removed, rm_reason = await _remove_container_once(docker_bin, container_name, cleanup_deadline, safe_env)
-    if removed and not interrupted_create:
-        return CleanupResult(confirmed=True)
-
-    if interrupted_create:
-        # Give an interrupted `docker create` a short window to finish registering before concluding absence.
-        for delay in (0.1, 0.25):
-            remaining = cleanup_deadline - loop.time()
-            if remaining <= 0:
-                break
-            await asyncio.sleep(min(delay, remaining))
-            removed, rm_reason = await _remove_container_once(docker_bin, container_name, cleanup_deadline, safe_env)
-            if removed:
-                return CleanupResult(confirmed=True)
-
-        presence = await _inspect_container_presence(docker_bin, container_name, cleanup_deadline, safe_env)
-        if presence == "absent":
-            return CleanupResult(confirmed=True)
-        if presence == "present":
-            removed, rm_reason = await _remove_container_once(docker_bin, container_name, cleanup_deadline, safe_env)
-            if removed:
-                return CleanupResult(confirmed=True)
-            presence = await _inspect_container_presence(docker_bin, container_name, cleanup_deadline, safe_env)
-            if presence == "absent":
-                return CleanupResult(confirmed=True)
-        return CleanupResult(confirmed=False, reason=rm_reason or "Container cleanup could not be confirmed.")
-
-    presence = await _inspect_container_presence(docker_bin, container_name, cleanup_deadline, safe_env)
-    if presence == "absent":
-        return CleanupResult(confirmed=True)
-
-    for delay in (0.1, 0.25, 0.5):
+    rm_reason = "Cleanup deadline expired."
+    for delay in (0.0, 0.1, 0.25, 0.5):
         remaining = cleanup_deadline - loop.time()
         if remaining <= 0:
             break
-        await asyncio.sleep(min(delay, remaining))
+        if delay:
+            await asyncio.sleep(min(delay, remaining))
+
         removed, rm_reason = await _remove_container_once(docker_bin, container_name, cleanup_deadline, safe_env)
         if removed:
             return CleanupResult(confirmed=True)
-        presence = await _inspect_container_presence(docker_bin, container_name, cleanup_deadline, safe_env)
-        if presence == "absent":
+
+        # A lost create response leaves the daemon free to register the name after an absence check.
+        if not interrupted_create and await _container_is_absent(
+            docker_bin, container_name, cleanup_deadline, safe_env
+        ):
             return CleanupResult(confirmed=True)
 
-    return CleanupResult(confirmed=False, reason=rm_reason or "Container cleanup could not be confirmed.")
+    if interrupted_create:
+        rm_reason = f"Docker create did not confirm completion. {rm_reason}"
+
+    return CleanupResult(confirmed=False, reason=rm_reason)
 
 
 class DockerSandboxRunner:
@@ -1252,10 +1220,7 @@ class DockerSandboxRunner:
                     stdout="",
                     stderr=str(exc),
                 )
-            script = cast(str, validated["script"])
-            if self._shell == "bash" and not script.endswith("\n"):
-                script += "\n"
-            return script.encode("utf-8")
+            return cast(str, validated["script"]).encode("utf-8")
 
         if not isinstance(request.payload, dict):
             return RunResult(
@@ -1311,165 +1276,117 @@ class DockerSandboxRunner:
 
         loop = asyncio.get_running_loop()
         active_proc: asyncio.subprocess.Process | None = None
-        needs_cleanup = False
-        create_interrupted = False
-        cleanup_temp = False
+        needs_cleanup = True
+        create_interrupted = True
         cleanup_failed = False
         stdout_buf = bytearray()
         stderr_buf = bytearray()
         limit_event = asyncio.Event()
-        timed_out = False
-        limit_hit = False
-        oom_killed = False
-        never_started = False
-        confirmed_exit_code: int | None = None
-        inspect_error: str | None = None
+        outcome: Literal["exited", "timeout", "limit", "unavailable", "runner_error"] = "runner_error"
+        exit_code: int | None = None
+        diagnostic = ""
 
         try:
-            # Phase 1: docker create
-            create_interrupted = True
-            needs_cleanup = True
-            create_rc, _, create_err, create_to = await _run_bounded_docker_command(
-                create_cmd,
-                deadline=effective_deadline,
-                env=docker_env,
+            create_rc, _, create_err, create_timed_out = await _run_bounded_docker_command(
+                create_cmd, deadline=effective_deadline, env=docker_env
             )
-            if create_to:
-                timed_out = True
-                cleanup_temp = True
-            elif create_rc is None:
+            if create_timed_out:
+                raise TimeoutError
+            if create_rc is None:
+                # The CLI could not be spawned.
                 needs_cleanup = False
-                create_interrupted = False
-                return RunResult(
-                    target_os=scope.target_os,
-                    outcome="unavailable",
-                    exit_code=None,
-                    stdout="",
-                    stderr=create_err,
-                )
+                outcome = "unavailable"
+                diagnostic = create_err
             elif create_rc != 0:
-                needs_cleanup = False
-                create_interrupted = False
-                return RunResult(
-                    target_os=scope.target_os,
-                    outcome="unavailable",
-                    exit_code=None,
-                    stdout="",
-                    stderr=create_err.strip() or f"docker create failed with exit code {create_rc}.",
+                # Only a daemon response establishes that the create request finished.
+                create_interrupted = not (
+                    create_rc > 0 and create_err.lstrip().startswith("Error response from daemon:")
                 )
+                outcome = "unavailable"
+                diagnostic = create_err.strip() or f"docker create failed with exit code {create_rc}."
             else:
                 create_interrupted = False
-
-            # Phase 2: docker start --attach --interactive
-            if not timed_out:
                 if loop.time() >= effective_deadline:
-                    timed_out = True
-                    cleanup_temp = True
-                else:
-                    start_cmd = [self._docker_bin, "start", "--attach", "--interactive", container_name]
+                    raise TimeoutError
+
+                async with asyncio.timeout_at(effective_deadline):
+                    active_proc = await asyncio.create_subprocess_exec(
+                        self._docker_bin,
+                        "start",
+                        "--attach",
+                        "--interactive",
+                        container_name,
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        env=docker_env,
+                    )
+                    stdin, stdout, stderr = active_proc.stdin, active_proc.stdout, active_proc.stderr
+                    assert stdin is not None and stdout is not None and stderr is not None
+
+                    io_tasks = (
+                        asyncio.create_task(self._write_stdin(stdin, stdin_bytes)),
+                        asyncio.create_task(self._read_stream(stdout, stdout_buf, stderr_buf, limit_event)),
+                        asyncio.create_task(self._read_stream(stderr, stderr_buf, stdout_buf, limit_event)),
+                        asyncio.create_task(active_proc.wait()),
+                    )
+                    io_done = asyncio.gather(*io_tasks)
+                    limit_task = asyncio.create_task(limit_event.wait())
+                    waiters: tuple[asyncio.Future[Any], ...] = (io_done, limit_task)
                     try:
-                        async with asyncio.timeout_at(effective_deadline):
-                            active_proc = await asyncio.create_subprocess_exec(
-                                *start_cmd,
-                                stdin=asyncio.subprocess.PIPE,
-                                stdout=asyncio.subprocess.PIPE,
-                                stderr=asyncio.subprocess.PIPE,
-                                env=docker_env,
-                            )
-                    except TimeoutError:
-                        timed_out = True
-                        cleanup_temp = True
-                    except FileNotFoundError:
-                        return RunResult(
-                            target_os=scope.target_os,
-                            outcome="unavailable",
-                            exit_code=None,
-                            stdout="",
-                            stderr=f"Docker CLI not found: {self._docker_bin}",
-                        )
-                    except OSError as exc:
-                        return RunResult(
-                            target_os=scope.target_os,
-                            outcome="runner_error",
-                            exit_code=None,
-                            stdout="",
-                            stderr=f"Failed to start container: {exc}",
-                        )
+                        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+                        if not limit_event.is_set():
+                            await io_done
+                    finally:
+                        for task in (*io_tasks, limit_task):
+                            task.cancel()
+                        await asyncio.gather(io_done, *io_tasks, limit_task, return_exceptions=True)
 
-                    if active_proc is not None:
-                        assert active_proc.stdin is not None
-                        assert active_proc.stdout is not None
-                        assert active_proc.stderr is not None
-                        stdin_writer = active_proc.stdin
-                        stdout_reader = active_proc.stdout
-                        stderr_reader = active_proc.stderr
+                if not limit_event.is_set():
+                    inspect_deadline = min(effective_deadline, loop.time() + INSPECT_TIMEOUT_SECONDS)
+                    inspect_rc, inspect_out, inspect_err, inspect_timed_out = await _run_bounded_docker_command(
+                        [
+                            self._docker_bin,
+                            "inspect",
+                            "--type=container",
+                            "--format",
+                            "{{json .State}}",
+                            container_name,
+                        ],
+                        deadline=inspect_deadline,
+                        env=docker_env,
+                    )
+                    if inspect_timed_out and loop.time() >= effective_deadline:
+                        raise TimeoutError
 
-                        async def _run_all() -> int:
-                            assert active_proc is not None
-                            await asyncio.gather(
-                                self._write_stdin(stdin_writer, stdin_bytes),
-                                self._read_stream(stdout_reader, stdout_buf, stderr_buf, limit_event),
-                                self._read_stream(stderr_reader, stderr_buf, stdout_buf, limit_event),
-                            )
-                            return await active_proc.wait()
-
-                        run_task: asyncio.Task[int] = asyncio.create_task(_run_all())
-                        limit_task: asyncio.Task[bool] = asyncio.create_task(limit_event.wait())
-                        try:
-                            if loop.time() >= effective_deadline:
-                                timed_out = True
-                            else:
-                                async with asyncio.timeout_at(effective_deadline):
-                                    done, _ = await asyncio.wait(
-                                        {run_task, limit_task}, return_when=asyncio.FIRST_COMPLETED
-                                    )
-                                    if limit_task in done and not run_task.done():
-                                        limit_hit = True
-                                    else:
-                                        await run_task
-                        except TimeoutError:
-                            timed_out = True
-                        finally:
-                            for task in (limit_task, run_task):
-                                if not task.done():
-                                    task.cancel()
-                            await asyncio.gather(limit_task, run_task, return_exceptions=True)
-
-                        if timed_out or limit_hit or limit_event.is_set():
-                            cleanup_temp = True
+                    if inspect_rc != 0 or inspect_timed_out:
+                        diagnostic = inspect_err.strip() or "Failed to inspect container state."
+                    else:
+                        state = self._parse_container_state(inspect_out)
+                        if state == "oom":
+                            outcome = "limit"
+                            diagnostic = "Container exceeded memory limit (OOMKilled)."
+                        elif state == "never_started":
+                            outcome = "unavailable"
+                            diagnostic = "Container failed to start."
+                        elif state is None:
+                            diagnostic = "Malformed or unconfirmed container state from docker inspect."
                         else:
-                            # Phase 3: authoritative docker inspect after start returns cleanly
-                            inspect_deadline = loop.time() + INSPECT_TIMEOUT_SECONDS
-                            ins_rc, ins_out, ins_err, ins_to = await _run_bounded_docker_command(
-                                [self._docker_bin, "inspect", "--format", "{{json .State}}", container_name],
-                                deadline=inspect_deadline,
-                                env=docker_env,
-                            )
-                            if ins_to or ins_rc != 0:
-                                inspect_error = ins_err.strip() or "Failed to inspect container state."
-                                cleanup_temp = True
-                            else:
-                                state_info = self._parse_container_state(ins_out)
-                                if state_info is None:
-                                    inspect_error = "Malformed container state from docker inspect."
-                                    cleanup_temp = True
-                                elif state_info == "oom":
-                                    oom_killed = True
-                                    cleanup_temp = True
-                                elif state_info == "never_started":
-                                    never_started = True
-                                    cleanup_temp = True
-                                else:
-                                    confirmed_exit_code = state_info
-                                    cleanup_temp = confirmed_exit_code != 0
-        except BaseException:
-            cleanup_temp = True
-            raise
+                            outcome = "exited"
+                            exit_code = state
+        except TimeoutError:
+            outcome = "timeout"
+            diagnostic = "Container execution timed out."
+        except FileNotFoundError:
+            outcome = "unavailable"
+            diagnostic = f"Docker CLI not found: {self._docker_bin}"
+        except OSError as exc:
+            outcome = "runner_error"
+            diagnostic = f"Failed to execute container: {exc}"
         finally:
             if needs_cleanup:
-
-                async def _finalize() -> CleanupResult:
-                    return await cleanup_docker_container(
+                cleanup_task = asyncio.create_task(
+                    cleanup_docker_container(
                         self._docker_bin,
                         container_name,
                         active_proc,
@@ -1477,8 +1394,7 @@ class DockerSandboxRunner:
                         env=docker_env,
                         interrupted_create=create_interrupted,
                     )
-
-                cleanup_task = asyncio.create_task(_finalize())
+                )
                 cancelled_during_cleanup = False
                 while not cleanup_task.done():
                     try:
@@ -1487,13 +1403,13 @@ class DockerSandboxRunner:
                         cancelled_during_cleanup = True
 
                 cleanup_result = cleanup_task.result()
-                if not cleanup_result.confirmed:
-                    cleanup_failed = True
+                cleanup_failed = not cleanup_result.confirmed
+                if cleanup_failed:
                     reason = f"Cleanup unconfirmed for container {container_name}: {cleanup_result.reason}"
                     self._blocked = True
                     self._blocked_reason = reason
                     _log.error("sandbox_cleanup_unconfirmed", extra={"reason": reason})
-                elif cleanup_temp and temp_name is not None:
+                elif temp_name is not None and exit_code != 0:
                     _unlink_workspace_temp(workspace_path, request.payload.get("path"), temp_name)
 
                 if cancelled_during_cleanup:
@@ -1506,69 +1422,16 @@ class DockerSandboxRunner:
                 exit_code=None,
                 stdout="",
                 stderr=self._blocked_reason or "Container cleanup could not be confirmed.",
-                truncated=False,
             )
 
-        stdout_text = stdout_buf.decode("utf-8", errors="replace").replace("\r\n", "\n")
-        stderr_text = stderr_buf.decode("utf-8", errors="replace").replace("\r\n", "\n")
-
-        if limit_hit or limit_event.is_set():
-            return RunResult(
-                target_os=scope.target_os,
-                outcome="limit",
-                exit_code=None,
-                stdout=stdout_text,
-                stderr=stderr_text,
-                truncated=True,
-            )
-
-        if timed_out:
-            return RunResult(
-                target_os=scope.target_os,
-                outcome="timeout",
-                exit_code=None,
-                stdout=stdout_text,
-                stderr=stderr_text or "Container execution timed out.",
-                truncated=False,
-            )
-
-        if oom_killed:
-            return RunResult(
-                target_os=scope.target_os,
-                outcome="limit",
-                exit_code=None,
-                stdout=stdout_text,
-                stderr=stderr_text or "Container exceeded memory limit (OOMKilled).",
-                truncated=False,
-            )
-
-        if never_started:
-            return RunResult(
-                target_os=scope.target_os,
-                outcome="unavailable",
-                exit_code=None,
-                stdout=stdout_text,
-                stderr=stderr_text or "Container failed to start.",
-                truncated=False,
-            )
-
-        if confirmed_exit_code is not None:
-            return RunResult(
-                target_os=scope.target_os,
-                outcome="exited",
-                exit_code=confirmed_exit_code,
-                stdout=stdout_text,
-                stderr=stderr_text,
-                truncated=False,
-            )
-
+        truncated = limit_event.is_set()
         return RunResult(
             target_os=scope.target_os,
-            outcome="runner_error",
-            exit_code=None,
-            stdout=stdout_text,
-            stderr=stderr_text or inspect_error or "Unknown sandbox runner failure.",
-            truncated=False,
+            outcome="limit" if truncated else outcome,
+            exit_code=exit_code,
+            stdout=stdout_buf.decode("utf-8", errors="replace").replace("\r\n", "\n"),
+            stderr=stderr_buf.decode("utf-8", errors="replace").replace("\r\n", "\n") or diagnostic,
+            truncated=truncated,
         )
 
     @staticmethod
@@ -1585,10 +1448,12 @@ class DockerSandboxRunner:
 
         status = state.get("Status")
         started_at = state.get("StartedAt")
-        if status == "created" or not isinstance(started_at, str) or started_at.startswith("0001-01-01"):
-            return "never_started"
+        if state.get("Running") is not False or not isinstance(started_at, str) or not started_at:
+            return None
 
-        if state.get("Running") is not False or status != "exited":
+        if started_at.startswith("0001-01-01"):
+            return "never_started" if status == "created" else None
+        if status != "exited":
             return None
 
         error_text = state.get("Error")
@@ -1650,25 +1515,14 @@ class DockerSandboxRunner:
         for proxy_var in _PROXY_ENV_VARS:
             cmd.extend(["-e", f"{proxy_var}="])
 
-        if operation in _FILE_OPERATIONS:
-            cmd.extend(["-e", "PYTHONDONTWRITEBYTECODE=1", self._image, "python3", "-I", HELPER_PATH])
-        elif self._shell == "pwsh":
-            cmd.extend(
-                [
-                    "-e",
-                    "PYTHONDONTWRITEBYTECODE=1",
-                    "-e",
-                    "POWERSHELL_TELEMETRY_OPTOUT=1",
-                    "-e",
-                    "NO_COLOR=1",
-                    self._image,
-                    "python3",
-                    "-I",
-                    PWSH_HELPER_PATH,
-                ]
-            )
+        if operation == "shell_run" and self._shell == "pwsh":
+            cmd.extend(["-e", "POWERSHELL_TELEMETRY_OPTOUT=1", "-e", "NO_COLOR=1"])
+
+        cmd.extend(["-e", "PYTHONDONTWRITEBYTECODE=1", self._image, "python3", "-I"])
+        if operation == "shell_run":
+            cmd.extend([SHELL_HELPER_PATH, self._shell])
         else:
-            cmd.extend([self._image, "/bin/bash", "--noprofile", "--norc", "-s"])
+            cmd.append(HELPER_PATH)
 
         return cmd
 
@@ -1681,8 +1535,9 @@ class DockerSandboxRunner:
             pass
         finally:
             stdin.close()
-            with suppress(BrokenPipeError, ConnectionResetError, OSError):
-                await stdin.wait_closed()
+
+        with suppress(OSError):
+            await stdin.wait_closed()
 
     async def _read_stream(
         self,

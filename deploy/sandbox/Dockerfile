@@ -40,6 +40,7 @@ RUN groupadd --gid 1000 sandbox \
     && chmod 0555 /opt/sandbox
 
 COPY --chown=root:root --chmod=0555 fs_helper.py /opt/sandbox/fs_helper.py
+COPY --chown=root:root --chmod=0555 pwsh_helper.py /opt/sandbox/pwsh_helper.py
 
 WORKDIR /workspace
 USER sandbox

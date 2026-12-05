@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
 import sys
@@ -10,6 +11,7 @@ from typing import Any
 
 WORKSPACE_ROOT = "/workspace"
 MAX_FILE_BYTES = 4 * 1024 * 1024
+MAX_PATH_BYTES = 4096
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_RESPONSE_BYTES = 240 * 1024
 MAX_SCAN_ENTRIES = 10_000
@@ -22,6 +24,13 @@ MAX_READ_LINES = 2000
 DEFAULT_READ_BYTES = 65_536
 MAX_READ_BYTES = 262_144
 
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_VERSION_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_TREE_KEYS = frozenset({"path", "max_depth", "max_entries"})
+_READ_KEYS = frozenset({"path", "start_line", "max_lines", "max_bytes"})
+_REPLACE_KEYS = frozenset({"path", "expected_version", "old_text", "new_text", "replace_all"})
+_REQUEST_KEYS = frozenset({"operation", "payload", "temp_name"})
+
 
 class HelperError(Exception):
     def __init__(self, code: str, message: str, details: dict[str, Any] | None = None) -> None:
@@ -31,15 +40,33 @@ class HelperError(Exception):
         self.details = details or {}
 
 
+def _reject_unknown_keys(obj: dict[str, Any], allowed: frozenset[str], *, error_code: str = "invalid_argument") -> None:
+    unknown = sorted(set(obj) - allowed)
+    if unknown:
+        raise HelperError(error_code, f"unknown keys are not permitted: {', '.join(unknown)}")
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise HelperError("invalid_json", f"non-standard JSON constant is not permitted: {value}")
+
+
 def _split_relative_path(raw: Any, *, allow_root: bool) -> list[str]:
     if not isinstance(raw, str):
         raise HelperError("invalid_argument", "path must be a string")
+    try:
+        encoded = raw.encode("utf-8")
+    except UnicodeEncodeError:
+        raise HelperError("invalid_argument", "path must be valid UTF-8") from None
+    if len(encoded) > MAX_PATH_BYTES:
+        raise HelperError("invalid_argument", f"path exceeds maximum length of {MAX_PATH_BYTES} bytes")
     if "\0" in raw:
         raise HelperError("forbidden_path", "path must not contain null bytes")
     if "\\" in raw:
         raise HelperError("forbidden_path", "path must use forward slashes")
     if raw.startswith("/") or raw.startswith("~"):
         raise HelperError("forbidden_path", "absolute and home-relative paths are forbidden")
+    if _DRIVE_PREFIX_RE.match(raw):
+        raise HelperError("forbidden_path", "drive-prefixed paths are forbidden")
 
     if raw in ("", "."):
         if allow_root:
@@ -155,6 +182,7 @@ def _parse_int(payload: dict[str, Any], key: str, default: int, *, minimum: int,
 
 
 def _op_file_tree(payload: dict[str, Any]) -> dict[str, Any]:
+    _reject_unknown_keys(payload, _TREE_KEYS)
     parts = _split_relative_path(payload.get("path", "."), allow_root=True)
     max_depth = _parse_int(payload, "max_depth", DEFAULT_TREE_DEPTH, minimum=1, maximum=MAX_TREE_DEPTH)
     max_entries = _parse_int(payload, "max_entries", DEFAULT_TREE_ENTRIES, minimum=1, maximum=MAX_TREE_ENTRIES)
@@ -164,7 +192,7 @@ def _op_file_tree(payload: dict[str, Any]) -> dict[str, Any]:
     truncated = False
     stop_walk = False
     scanned = 0
-    used_bytes = _json_bytes_len({"root": root_rel, "entries": [], "truncated": True})
+    used_bytes = _json_bytes_len({"root": root_rel, "entries": [], "truncated": False})
 
     def try_append(entry: dict[str, Any]) -> bool:
         nonlocal truncated, stop_walk, used_bytes
@@ -184,18 +212,25 @@ def _op_file_tree(payload: dict[str, Any]) -> dict[str, Any]:
     def walk(dir_fd: int, prefix: str, depth: int) -> None:
         nonlocal truncated, stop_walk, scanned
         raw_items: list[os.DirEntry[str]] = []
-        with os.scandir(dir_fd) as it:
-            for item in it:
-                if scanned >= MAX_SCAN_ENTRIES:
-                    truncated = True
-                    stop_walk = True
-                    break
-                scanned += 1
-                raw_items.append(item)
+        try:
+            with os.scandir(dir_fd) as it:
+                for item in it:
+                    if scanned >= MAX_SCAN_ENTRIES:
+                        truncated = True
+                        stop_walk = True
+                        break
+                    scanned += 1
+                    raw_items.append(item)
+        except OSError as exc:
+            if depth == 1:
+                raise HelperError("io_error", exc.strerror or str(exc)) from None
+            return
 
         raw_items.sort(key=lambda e: e.name)
 
         for item in raw_items:
+            if stop_walk:
+                return
             if item.is_symlink():
                 continue
 
@@ -214,7 +249,7 @@ def _op_file_tree(payload: dict[str, Any]) -> dict[str, Any]:
             if stat.S_ISDIR(st.st_mode):
                 if not try_append({"path": rel_path, "type": "dir"}):
                     return
-                if depth < max_depth:
+                if depth < max_depth and not stop_walk:
                     try:
                         child_fd = os.open(item.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
                     except OSError:
@@ -241,6 +276,7 @@ def _op_file_tree(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _op_file_read(payload: dict[str, Any]) -> dict[str, Any]:
+    _reject_unknown_keys(payload, _READ_KEYS)
     parts = _split_relative_path(payload.get("path"), allow_root=False)
     start_line = _parse_int(payload, "start_line", 1, minimum=1, maximum=10_000_000)
     max_lines = _parse_int(payload, "max_lines", DEFAULT_READ_LINES, minimum=1, maximum=MAX_READ_LINES)
@@ -273,7 +309,7 @@ def _op_file_read(payload: dict[str, Any]) -> dict[str, Any]:
             "total_lines": total_lines,
             "start_line": start_line,
             "end_line": max(total_lines, start_line),
-            "truncated": True,
+            "truncated": False,
         }
     )
     json_content_budget = max(0, MAX_RESPONSE_BYTES - envelope_overhead)
@@ -326,14 +362,15 @@ def _resolve_temp_name(raw_temp_name: Any) -> str:
 
 
 def _op_file_replace(payload: dict[str, Any], *, temp_name: str | None = None) -> dict[str, Any]:
+    _reject_unknown_keys(payload, _REPLACE_KEYS)
     parts = _split_relative_path(payload.get("path"), allow_root=False)
     expected_version = payload.get("expected_version")
     old_text = payload.get("old_text")
     new_text = payload.get("new_text")
     replace_all = payload.get("replace_all", False)
 
-    if not isinstance(expected_version, str) or not expected_version.strip():
-        raise HelperError("invalid_argument", "expected_version must be a non-empty string")
+    if not isinstance(expected_version, str) or _VERSION_RE.fullmatch(expected_version) is None:
+        raise HelperError("invalid_argument", "expected_version must match sha256:<64 lowercase hex>")
     if not isinstance(old_text, str) or old_text == "":
         raise HelperError("invalid_argument", "old_text must be a non-empty string")
     if not isinstance(new_text, str):
@@ -341,11 +378,23 @@ def _op_file_replace(payload: dict[str, Any], *, temp_name: str | None = None) -
     if not isinstance(replace_all, bool):
         raise HelperError("invalid_argument", "replace_all must be a boolean")
 
+    try:
+        old_bytes = old_text.encode("utf-8")
+        new_bytes = new_text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise HelperError("invalid_argument", "old_text and new_text must be valid UTF-8") from None
+
+    if len(old_bytes) > MAX_FILE_BYTES or len(new_bytes) > MAX_FILE_BYTES:
+        raise HelperError("file_too_large", f"replacement text exceeds maximum size of {MAX_FILE_BYTES} bytes")
+
     filename = parts[-1]
     parent_fd = _open_dir_chain(parts[:-1])
     try:
         # Serialize cooperating replacements on the parent directory across containers.
-        fcntl.flock(parent_fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(parent_fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            raise HelperError("io_error", exc.strerror or str(exc)) from None
         try:
             raw, mode = _read_regular_file(parent_fd, filename)
             actual_version = _version_of(raw)
@@ -371,7 +420,7 @@ def _op_file_replace(payload: dict[str, Any], *, temp_name: str | None = None) -
                 )
 
             replacements = occurrences if replace_all else 1
-            projected_size = len(raw) + replacements * (len(new_text.encode("utf-8")) - len(old_text.encode("utf-8")))
+            projected_size = len(raw) + replacements * (len(new_bytes) - len(old_bytes))
             if projected_size > MAX_FILE_BYTES:
                 raise HelperError("file_too_large", f"updated file exceeds maximum size of {MAX_FILE_BYTES} bytes")
 
@@ -381,15 +430,21 @@ def _op_file_replace(payload: dict[str, Any], *, temp_name: str | None = None) -
                 raise HelperError("file_too_large", f"updated file exceeds maximum size of {MAX_FILE_BYTES} bytes")
 
             tmp_name = _resolve_temp_name(temp_name)
-            tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=parent_fd)
+            try:
+                tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=parent_fd)
+            except OSError as exc:
+                raise HelperError("io_error", exc.strerror or str(exc)) from None
             replaced = False
             try:
-                os.fchmod(tmp_fd, mode)
-                view = memoryview(updated_bytes)
-                written = 0
-                while written < len(view):
-                    written += os.write(tmp_fd, view[written:])
-                os.fsync(tmp_fd)
+                try:
+                    view = memoryview(updated_bytes)
+                    written = 0
+                    while written < len(view):
+                        written += os.write(tmp_fd, view[written:])
+                    os.fchmod(tmp_fd, mode)
+                    os.fsync(tmp_fd)
+                except OSError as exc:
+                    raise HelperError("io_error", exc.strerror or str(exc)) from None
                 os.close(tmp_fd)
                 tmp_fd = -1
 
@@ -403,7 +458,10 @@ def _op_file_replace(payload: dict[str, Any], *, temp_name: str | None = None) -
                         {"expected_version": expected_version, "actual_version": current_version},
                     )
 
-                os.replace(tmp_name, filename, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                try:
+                    os.replace(tmp_name, filename, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                except OSError as exc:
+                    raise HelperError("io_error", exc.strerror or str(exc)) from None
                 replaced = True
             finally:
                 if tmp_fd != -1:
@@ -414,7 +472,10 @@ def _op_file_replace(payload: dict[str, Any], *, temp_name: str | None = None) -
                     except OSError:
                         pass
         finally:
-            fcntl.flock(parent_fd, fcntl.LOCK_UN)
+            try:
+                fcntl.flock(parent_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
     finally:
         os.close(parent_fd)
 
@@ -436,9 +497,10 @@ def main() -> int:
         except UnicodeDecodeError:
             raise HelperError("invalid_utf8", "request must be valid UTF-8") from None
 
-        request = json.loads(raw_input)
+        request = json.loads(raw_input, parse_constant=_reject_json_constant)
         if not isinstance(request, dict):
             raise HelperError("invalid_request", "request must be a JSON object")
+        _reject_unknown_keys(request, _REQUEST_KEYS, error_code="invalid_request")
 
         operation = request.get("operation")
         payload = request.get("payload")

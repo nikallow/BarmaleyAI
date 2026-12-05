@@ -26,7 +26,7 @@ Set `ASSISTANT_DATABASE_URL` in the environment or `.env` and run `mise run migr
 
 ## Sandbox image
 
-The sandbox runner (`src/assistant/sandbox.py`) uses the local Docker CLI to run temporary, isolated Linux containers for `file_tree`, `file_read`, and `file_replace` against an operator-configured workspace directory.
+The sandbox runner (`src/assistant/sandbox.py`) uses the local Docker CLI (`unix://` daemon, no image auto-pull) to run temporary, isolated Linux containers for `file_tree`, `file_read`, `file_replace`, and `shell_run` against an operator-configured dedicated workspace directory (`ASSISTANT_WORKSPACE_PATH`).
 
 Build the sandbox image once (or after modifying `deploy/sandbox/`):
 
@@ -34,7 +34,16 @@ Build the sandbox image once (or after modifying `deploy/sandbox/`):
 mise run sandbox-build
 ```
 
-The image (`barmaley-sandbox:latest`) includes Python 3.14, Bash, PowerShell 7+, basic Linux utilities, and the trusted file helper (`/opt/sandbox/fs_helper.py`). Containers run without network access, as a non-root user, with a read-only root filesystem, dropped capabilities, bounded CPU/memory/PIDs/tmpfs/output, and mount only the configured workspace (read-only for `file_tree`/`file_read`, writable for `file_replace`).
+The image (`barmaley-sandbox:latest`, configurable via `ASSISTANT_SANDBOX_IMAGE`) includes Python 3.14, Bash, PowerShell 7+, basic Linux utilities, the trusted file helper (`/opt/sandbox/fs_helper.py`), and the PowerShell entrypoint (`/opt/sandbox/pwsh_helper.py`). Select the active shell profile at daemon startup via `ASSISTANT_SHELL=bash` (default) or `ASSISTANT_SHELL=pwsh`; restart the daemon after switching shells (and bump `ASSISTANT_WORKSPACE_VERSION`).
+
+Containers run without network access (`--network=none`), as the host non-root UID/GID (or `1000:1000` when invoked as root), with a read-only root filesystem, dropped capabilities, `no-new-privileges`, bounded CPU/memory/PIDs/tmpfs/shm/combined output (`256 KiB`), and empty proxy environment overrides. Only the configured workspace is mounted (read-only for `file_tree`, `file_read`, and `shell_run`; writable only for `file_replace`). On Fedora with SELinux enforcing, create a fresh dedicated directory owned by your host user outside the source checkout and home root; do not disable SELinux.
+
+Verify the local sandbox build and run the Docker acceptance tests:
+
+```sh
+mise run sandbox-build
+uv run pytest -m docker -v
+```
 
 ## Interactive CLI and daemon
 

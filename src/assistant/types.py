@@ -19,6 +19,30 @@ COMPLETED_EFFECTS_WARNING = "External actions already completed and remain in ef
 
 
 @dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: str
+
+
+@dataclass(frozen=True)
+class AssistantTurn:
+    text: str | None
+    calls: tuple[ToolCall, ...]
+    finish_reason: str
+    input_tokens: int | None
+    output_tokens: int | None
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    call_id: str
+    status: Literal["ok", "denied", "invalid_args", "failed", "limit", "proposed"]
+    content: Obj
+    truncated: bool = False
+
+
+@dataclass(frozen=True)
 class Scope:
     owner: str
     conversation: str

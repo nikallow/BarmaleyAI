@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+import requests
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -52,6 +53,7 @@ from assistant.domain.reminders import Reminder
 from assistant.domain.tasks import EffectJob, Job, Proposal, TaskOutcome, TerminalStatus, TurnJob, TurnResult
 from assistant.domain.time import Deadline
 from assistant.domain.tools import (
+    ApprovedResult,
     EffectIntent,
     EffectObservation,
     KnownEffectStatus,
@@ -65,7 +67,12 @@ from assistant.infrastructure.docker.workspace import DockerWorkspaceBackend
 from assistant.infrastructure.litellm.gateway import LiteLLMGateway
 from assistant.infrastructure.telegram.transport import TelegramTransport
 from assistant.infrastructure.telemetry.logging import configure_logging
-from assistant.infrastructure.telemetry.tracing import build_resource, configure_tracing
+from assistant.infrastructure.telemetry.tracing import (
+    TracingHandle,
+    build_resource,
+    configure_tracing,
+    create_otlp_exporter,
+)
 from assistant.tools.dispatcher import ToolDispatcher
 from assistant.tools.ports import EffectObserver
 from assistant.tracing import get_tracer, safe_span, use_tracer_provider
@@ -1280,3 +1287,289 @@ def test_tracing_shutdown_is_bounded_when_endpoint_hangs() -> None:
         for conn in accepted:
             conn.close()
         server.close()
+
+
+@pytest.mark.parametrize(
+    "bad_endpoint",
+    [
+        "http://[::1",
+        "http://[::1:4318",
+        "http://127.0.0.1:abc",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:99999",
+        "http://user:MARKER_OTLP_PASS@127.0.0.1:4318",
+        "http://127.0.0.1:4318/v1/traces",
+    ],
+)
+def test_malformed_otlp_endpoint_normalized_to_tracing_configuration_error(tmp_path: Path, bad_endpoint: str) -> None:
+    env = _base_env(tmp_path)
+
+    with pytest.raises(TracingConfigurationError) as exc_info:
+        load_settings({**env, "OTEL_EXPORTER_OTLP_ENDPOINT": bad_endpoint})
+
+    assert bad_endpoint not in str(exc_info.value)
+    assert "MARKER_OTLP_PASS" not in str(exc_info.value)
+
+    tolerated = load_settings({**env, "OTEL_EXPORTER_OTLP_ENDPOINT": bad_endpoint}, tolerate_invalid_otlp=True)
+    assert tolerated.otlp_endpoint is None
+    assert tolerated.otlp_configuration_invalid
+
+
+@pytest.mark.parametrize(
+    "ambient_var",
+    [
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+        "OTEL_EXPORTER_OTLP_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_CLIENT_KEY",
+        "OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY",
+        "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE",
+    ],
+)
+def test_unsupported_ambient_otlp_env_vars_rejected_when_tracing_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ambient_var: str
+) -> None:
+    env = _base_env(tmp_path)
+    disabled = load_settings({**env, ambient_var: "MARKER_AMBIENT_SECRET"})
+    assert disabled.otlp_endpoint is None
+    assert not disabled.otlp_configuration_invalid
+
+    enabled_env = {**env, "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318", ambient_var: "MARKER_AMBIENT_SECRET"}
+    with pytest.raises(TracingConfigurationError) as exc_info:
+        load_settings(enabled_env)
+    assert "MARKER_AMBIENT_SECRET" not in str(exc_info.value)
+
+    tolerated = load_settings(enabled_env, tolerate_invalid_otlp=True)
+    assert tolerated.otlp_endpoint is None
+    assert tolerated.otlp_configuration_invalid
+
+    monkeypatch.setenv(ambient_var, "MARKER_AMBIENT_SECRET")
+    with pytest.raises(ValueError, match="Unsupported ambient OTLP"):
+        create_otlp_exporter("http://127.0.0.1:4318")
+
+
+def test_create_otlp_exporter_disables_trust_env_and_closes_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    created: list[requests.Session] = []
+    closed = False
+    original_session = requests.Session
+
+    class _TrackedSession(original_session):
+        def __init__(self) -> None:
+            super().__init__()
+            created.append(self)
+
+        @override
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+            super().close()
+
+    monkeypatch.setattr("assistant.infrastructure.telemetry.tracing.requests.Session", _TrackedSession)
+
+    exporter = create_otlp_exporter("http://127.0.0.1:4318")
+    assert len(created) == 1
+    assert created[0].trust_env is False
+    assert not closed
+
+    exporter.shutdown()
+    assert closed
+
+
+class _ReclassifyingStore:
+    def __init__(
+        self,
+        job: Job,
+        *,
+        returned_status: TerminalStatus,
+        cancel_flag: bool = False,
+        finish_exc: BaseException | None = None,
+    ) -> None:
+        self._jobs = [job]
+        self._returned_status = returned_status
+        self._cancel_flag = cancel_flag
+        self._finish_exc = finish_exc
+
+    @asynccontextmanager
+    async def worker_guard(self) -> AsyncGenerator[WorkerQueue]:
+        yield _QueueStub(self._jobs)
+
+    async def cancel_requested(self, scope: Scope) -> bool:
+        _ = scope
+        return self._cancel_flag
+
+    async def finish(self, scope: Scope, outcome: TaskOutcome) -> TerminalStatus:
+        _ = (scope, outcome)
+        if self._finish_exc is not None:
+            raise self._finish_exc
+        return self._returned_status
+
+
+class _SimpleTurnStub:
+    def __init__(self, *, fail_code: str | None = None, wait_forever: bool = False) -> None:
+        self._fail_code = fail_code
+        self._wait_forever = wait_forever
+
+    async def run(self, scope: Scope, text: str, *, deadline: Deadline) -> TurnResult:
+        _ = (scope, text, deadline)
+        if self._wait_forever:
+            await asyncio.sleep(10)
+        if self._fail_code is not None:
+            raise AssistantError(self._fail_code, "simulated failure")
+        return TurnResult(Transcript((TextMessage("user", text), AssistantMessage("ok"))), ())
+
+
+class _UnusedEffectStub:
+    @staticmethod
+    async def execute_approved(scope: Scope, proposal: Proposal, *, deadline: Deadline) -> ApprovedResult:
+        _ = (scope, proposal, deadline)
+        msg = "unused"
+        raise AssertionError(msg)
+
+
+async def _run_reclassification_case(
+    provider: TracerProvider,
+    store: _ReclassifyingStore,
+    turn: _SimpleTurnStub,
+    *,
+    expect_error: type[BaseException] | None = None,
+) -> None:
+    worker = Worker(store, turn, _UnusedEffectStub(), owner_id="owner-1", authorization=_AUTH)
+    with use_tracer_provider(provider):
+        task = asyncio.create_task(worker.run())
+        try:
+            await asyncio.sleep(0.08)
+        finally:
+            if not task.done():
+                task.cancel()
+            (result,) = await asyncio.gather(task, return_exceptions=True)
+            if expect_error is not None:
+                assert isinstance(result, expect_error)
+
+
+def test_worker_span_reclassification_and_pre_finish_cancellation() -> None:
+    provider, exporter = _new_provider()
+    future = datetime.now(UTC) + timedelta(minutes=5)
+
+    async def run_all() -> None:
+        await _run_reclassification_case(
+            provider,
+            _ReclassifyingStore(TurnJob(_scope(101), "cli", "hi", future), returned_status="uncertain"),
+            _SimpleTurnStub(fail_code="gateway_unavailable"),
+        )
+        await _run_reclassification_case(
+            provider,
+            _ReclassifyingStore(
+                TurnJob(_scope(102), "cli", "hi", future), returned_status="uncertain", cancel_flag=True
+            ),
+            _SimpleTurnStub(wait_forever=True),
+        )
+        await _run_reclassification_case(
+            provider,
+            _ReclassifyingStore(TurnJob(_scope(103), "cli", "hi", future), returned_status="cancelled"),
+            _SimpleTurnStub(),
+        )
+        await _run_reclassification_case(
+            provider,
+            _ReclassifyingStore(TurnJob(_scope(104), "cli", "hi", future), returned_status="cancelled"),
+            _SimpleTurnStub(fail_code="gateway_unavailable"),
+        )
+        await _run_reclassification_case(
+            provider,
+            _ReclassifyingStore(
+                TurnJob(_scope(105), "cli", "hi", future),
+                returned_status="failed",
+                finish_exc=PersistenceError("store_unavailable", "pg down"),
+            ),
+            _SimpleTurnStub(),
+            expect_error=PersistenceError,
+        )
+        await _run_reclassification_case(
+            provider,
+            _ReclassifyingStore(
+                TurnJob(_scope(106), "cli", "hi", future),
+                returned_status="completed",
+                finish_exc=asyncio.CancelledError(),
+            ),
+            _SimpleTurnStub(),
+        )
+
+    asyncio.run(run_all())
+    spans = exporter.get_finished_spans()
+    roots = {_attrs(s)["assistant.task.id"]: s for s in spans if s.name == "assistant.turn"}
+    finishes = {_attrs(s)["assistant.task.id"]: s for s in spans if s.name == "task.finish"}
+
+    for span in (roots[101], finishes[101], roots[102], finishes[102]):
+        assert _attrs(span)["assistant.task.status"] == "uncertain"
+        assert _attrs(span)["assistant.error.code"] == "effect_uncertain"
+        assert span.status.status_code == StatusCode.ERROR
+
+    for span in (roots[103], finishes[103], roots[104], finishes[104]):
+        assert _attrs(span)["assistant.task.status"] == "cancelled"
+        assert "assistant.error.code" not in _attrs(span)
+        assert span.status.status_code == StatusCode.UNSET
+
+    for span in (roots[105], finishes[105]):
+        assert _attrs(span)["assistant.task.status"] == "aborted"
+        assert _attrs(span)["assistant.error.code"] == "store_unavailable"
+        assert span.status.status_code == StatusCode.ERROR
+
+    for span in (roots[106], finishes[106]):
+        assert _attrs(span)["assistant.task.status"] == "aborted"
+        assert _attrs(span)["assistant.error.code"] == "cancelled"
+        assert span.status.status_code == StatusCode.ERROR
+
+
+def test_tracing_handle_shutdown_handles_force_flush_outcomes() -> None:
+    class _FakeProvider(TracerProvider):
+        def __init__(self, flush_action: Callable[[int], bool]) -> None:
+            super().__init__(resource=build_resource(), shutdown_on_exit=False)
+            self._flush_action = flush_action
+            self.shutdown_called = False
+
+        @override
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            return self._flush_action(timeout_millis)
+
+        @override
+        def shutdown(self) -> None:
+            self.shutdown_called = True
+
+    with _capture_json_logs("WARNING") as stream:
+        ok_provider = _FakeProvider(lambda _ms: True)
+        TracingHandle(provider=ok_provider).shutdown(timeout_seconds=1.0)
+        assert ok_provider.shutdown_called
+        assert _parse_logs(stream) == []
+
+    with _capture_json_logs("WARNING") as stream:
+        false_provider = _FakeProvider(lambda _ms: False)
+        TracingHandle(provider=false_provider).shutdown(timeout_seconds=1.0)
+        records = _parse_logs(stream)
+        assert any(r["event"] == "trace_flush_failed" and r["error_code"] == "trace_flush_failed" for r in records)
+
+    def _raise_flush(_ms: int) -> bool:
+        msg = "MARKER_FLUSH_SECRET"
+        raise RuntimeError(msg)
+
+    with _capture_json_logs("WARNING") as stream:
+        err_provider = _FakeProvider(_raise_flush)
+        TracingHandle(provider=err_provider).shutdown(timeout_seconds=1.0)
+        records = _parse_logs(stream)
+        assert any(r["event"] == "trace_flush_failed" and r["error_code"] == "trace_flush_error" for r in records)
+        assert "MARKER_FLUSH_SECRET" not in stream.getvalue()
+
+    release = threading.Event()
+    try:
+        with _capture_json_logs("WARNING") as stream:
+            slow_provider = _FakeProvider(lambda _ms: release.wait(2.0))
+            started = monotonic()
+            TracingHandle(provider=slow_provider).shutdown(timeout_seconds=0.2)
+            elapsed = monotonic() - started
+            records = _parse_logs(stream)
+            assert any(
+                r["event"] == "trace_flush_timeout" and r["error_code"] == "trace_flush_timeout" for r in records
+            )
+            assert elapsed < 0.8
+    finally:
+        release.set()

@@ -19,31 +19,73 @@ mise run check
 
 `mise run check` включает установку по lock-файлу. После изменения зависимостей выполните `mise run lock`.
 
-## Инфраструктура
+## Инфраструктура и развёртывание
 
-Скопируйте `.env.example` в `.env`, а `deploy/.env.example` в `deploy/.env`. Заполните реальные настройки.
-Ключ приложения LiteLLM должен быть ограниченным virtual key. Upstream credentials задаются в `deploy/.env`.
+Подробные параметры и ограничения описаны в [документации по конфигурации](docs/configuration.md).
+
+1. Скопируйте `deploy/.env.example` в `deploy/.env` и задайте пароли PostgreSQL, `LITELLM_MASTER_KEY`,
+   `LITELLM_SALT_KEY` и параметры chat upstream (`UPSTREAM_CHAT_BASE_URL`, `UPSTREAM_CHAT_MODEL`,
+   `UPSTREAM_CHAT_API_KEY`).
+2. При необходимости embeddings скопируйте `deploy/litellm/config.embeddings.example.yaml`, укажите путь в
+   `LITELLM_CONFIG_PATH` и заполните `UPSTREAM_EMBEDDING_*` в `deploy/.env`. Без этого Proxy запускается в
+   минимальной chat-only конфигурации.
+3. Запустите PostgreSQL, LiteLLM Proxy и Jaeger:
 
 ```bash
 mise run up
+```
+
+4. Создайте ограниченный virtual key в LiteLLM Dashboard (`http://127.0.0.1:4000/ui`) или через `POST /key/generate`
+   с `LITELLM_MASTER_KEY`, ограничив список разрешённых моделей (`["assistant-chat"]`, при включённых embeddings —
+   также `assistant-embedding`) и финансовый бюджет. Не передавайте `LITELLM_MASTER_KEY` в `.env` приложения.
+5. Скопируйте `.env.example` в `.env`, укажите полученный virtual key в `LITELLM_API_KEY`, фактический размер окна
+   модели в `ASSISTANT_CONTEXT_WINDOW` и выделенный абсолютный путь `ASSISTANT_WORKSPACE_PATH`.
+6. Примените миграции, соберите sandbox и проверьте синтаксис конфигурации:
+
+```bash
 mise run migrate
 mise run sandbox-build
 mise run check-config
 ```
 
 Для применения baseline нужна чистая база приложения. При наличии старой схемы используйте отдельную
-development-базу с pgvector.
+development-базу с pgvector. Команда `mise run check-config` проверяет синтаксис настроек, а не доступность
+PostgreSQL, LiteLLM, Telegram или Jaeger.
 
-`mise run serve` запускает daemon. `mise run chat` открывает CLI-клиент.
+7. Запустите daemon и в отдельном терминале откройте CLI:
+
+```bash
+mise run serve
+```
+
+```bash
+mise run chat
+```
+
+## Наблюдаемость
+
+Наблюдаемость разделена на три независимых механизма:
+
+| Система | Назначение |
+| --- | --- |
+| JSON logging (`stderr`) | События приложения, идентификаторы задач и безопасная диагностика |
+| Jaeger (`http://127.0.0.1:16686`) | Связанные traces сервиса `barmaley-ai` и длительность операций |
+| LiteLLM Dashboard (`http://127.0.0.1:4000/ui`) | Usage, разрешённые модели, расходы и финансовые бюджеты |
+
 Структурированные JSON Lines логи выводятся в `stderr`, поэтому диагностику можно фильтровать отдельно от CLI:
 
 ```bash
 ASSISTANT_LOG_LEVEL=DEBUG mise run serve 2> >(jq .)
 ```
 
-При заданной переменной `OTEL_EXPORTER_OTLP_ENDPOINT` (по умолчанию `http://127.0.0.1:4318`) приложение экспортирует трассировки по OTLP/HTTP protobuf на `/v1/traces` и добавляет `trace_id` и `span_id` в JSON-логи. После запуска сервисов (`mise run up`, `mise run check-config`, `mise run serve`) и выполнения запроса в отдельном терминале (`mise run chat`) трассировки сервиса `barmaley-ai` доступны в Jaeger UI по адресу `http://127.0.0.1:16686`. Пустое значение `OTEL_EXPORTER_OTLP_ENDPOINT` отключает экспорт.
+После выполнения контрольного запроса в CLI найдите запись с нужным `task_id` в `stderr` (например, `task_started`
+или `task_finished`), возьмите `trace_id` и откройте соответствующий trace в Jaeger UI (`http://127.0.0.1:16686`,
+сервис `barmaley-ai`). Usage и расходы по virtual key и alias модели отображаются в LiteLLM Dashboard
+(`http://127.0.0.1:4000/ui`).
 
-Состояние интеграций описано в [архитектуре реализации](docs/implementation.md).
+При пустом значении `OTEL_EXPORTER_OTLP_ENDPOINT` экспорт трассировок отключён. Недоступность Jaeger не прерывает
+работу Worker, Model Gateway, PostgreSQL, Telegram и Scheduler. Состояние интеграций описано в
+[архитектуре реализации](docs/implementation.md).
 
 ## Telegram
 

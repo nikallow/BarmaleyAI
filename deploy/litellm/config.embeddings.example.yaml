@@ -1,0 +1,32 @@
+# Optional LiteLLM Proxy configuration with embeddings enabled.
+# Point LITELLM_CONFIG_PATH in deploy/.env to a copy of this file and set
+# UPSTREAM_EMBEDDING_BASE_URL, UPSTREAM_EMBEDDING_MODEL, and UPSTREAM_EMBEDDING_API_KEY.
+model_list:
+  - model_name: assistant-chat
+    litellm_params:
+      model: os.environ/UPSTREAM_CHAT_MODEL
+      api_base: os.environ/UPSTREAM_CHAT_BASE_URL
+      api_key: os.environ/UPSTREAM_CHAT_API_KEY
+    # Configure custom per-token USD pricing when the upstream model is missing
+    # from LiteLLM's built-in cost map (divide per-1M-token price by 1_000_000):
+    # model_info:
+    #   input_cost_per_token: 0.000001
+    #   output_cost_per_token: 0.000002
+  - model_name: assistant-embedding
+    litellm_params:
+      model: os.environ/UPSTREAM_EMBEDDING_MODEL
+      api_base: os.environ/UPSTREAM_EMBEDDING_BASE_URL
+      api_key: os.environ/UPSTREAM_EMBEDDING_API_KEY
+    # model_info:
+    #   input_cost_per_token: 0.0000001
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 0
+litellm_settings:
+  num_retries: 0
+  request_timeout: 90
+  turn_off_message_logging: true
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  store_prompts_in_spend_logs: false

@@ -24,6 +24,7 @@ type _WorkerTask = asyncio.Task[TaskOutcome] | asyncio.Task[str]
 _TRUSTED_TASK_ERROR_CODES = frozenset(
     {
         "authorization_changed",
+        "budget_exceeded",
         "cancelled",
         "cleanup_unconfirmed",
         "context_too_large",
@@ -36,8 +37,10 @@ _TRUSTED_TASK_ERROR_CODES = frozenset(
         "effect_outcome_conflict",
         "effect_record_unconfirmed",
         "effect_uncertain",
+        "gateway_forbidden",
         "gateway_rate_limit",
         "gateway_rejected",
+        "gateway_unauthorized",
         "gateway_unavailable",
         "invalid_backend_result",
         "invalid_model_response",
@@ -67,6 +70,29 @@ def _tracer() -> Tracer:
 
 def _safe_task_error_code(raw: object) -> str:
     return sanitize_code(raw, _TRUSTED_TASK_ERROR_CODES, fallback="task_error")
+
+
+def _diagnostic_error_code(status: TerminalStatus, outcome: TaskOutcome) -> str | None:
+    if status == "completed":
+        return None
+
+    same_status = outcome.status == status
+    raw_code = outcome.error_code if same_status and outcome.error_code not in {None, ""} else None
+    if status == "cancelled":
+        return _safe_task_error_code(raw_code) if raw_code is not None else None
+    if status == "uncertain":
+        return _safe_task_error_code(raw_code) if raw_code is not None else "effect_uncertain"
+
+    return _safe_task_error_code(raw_code) if raw_code is not None else "task_failed"
+
+
+def _record_terminal_span(span: Span, status: TerminalStatus, outcome: TaskOutcome) -> None:
+    set_span_attributes(span, {"assistant.task.status": status})
+    code = _diagnostic_error_code(status, outcome)
+    if status in {"failed", "uncertain"}:
+        mark_span_error(span, error_code=code)
+    elif code is not None:
+        set_span_attributes(span, {"assistant.error.code": code})
 
 
 def _blocked_error_code(reason: str) -> str:
@@ -449,27 +475,16 @@ class Worker:
                 mark_span_error(span, error_code=_safe_task_error_code(exc.failure.code))
                 raise
             except asyncio.CancelledError:
-                set_span_attributes(span, {"assistant.task.status": "cancelled"})
+                set_span_attributes(span, {"assistant.task.status": "aborted"})
                 mark_span_error(span, error_code="cancelled")
                 raise
 
-            set_span_attributes(span, {"assistant.task.status": status})
-            if status in {"failed", "uncertain"}:
-                fallback = "effect_uncertain" if status == "uncertain" else "task_failed"
-                code = _safe_task_error_code(outcome.error_code) if outcome.error_code not in {None, ""} else fallback
-                mark_span_error(span, error_code=code)
-
+            _record_terminal_span(span, status, outcome)
             return status
 
     @staticmethod
     def _record_job_finished(span: Span, status: TerminalStatus, outcome: TaskOutcome) -> None:
-        set_span_attributes(span, {"assistant.task.status": status})
-        if status in {"failed", "uncertain"}:
-            fallback = "effect_uncertain" if status == "uncertain" else "task_failed"
-            code = _safe_task_error_code(outcome.error_code) if outcome.error_code not in {None, ""} else fallback
-            mark_span_error(span, error_code=code)
-        elif status == "cancelled" and outcome.error_code is not None:
-            set_span_attributes(span, {"assistant.error.code": _safe_task_error_code(outcome.error_code)})
+        _record_terminal_span(span, status, outcome)
 
     async def _run_job(self, queue: WorkerQueue, job: Job) -> None:
         kind: Literal["turn", "effect"] = "turn" if isinstance(job, TurnJob) else "effect"
@@ -524,7 +539,7 @@ class Worker:
             mark_span_error(root_span, error_code=_safe_task_error_code(exc.failure.code))
             raise
         except asyncio.CancelledError:
-            set_span_attributes(root_span, {"assistant.task.status": "cancelled"})
+            set_span_attributes(root_span, {"assistant.task.status": "aborted"})
             mark_span_error(root_span, error_code="cancelled")
             raise
 
@@ -577,7 +592,7 @@ class Worker:
         exc: BaseException,
     ) -> None:
         if isinstance(exc, asyncio.CancelledError):
-            set_span_attributes(root_span, {"assistant.task.status": "cancelled"})
+            set_span_attributes(root_span, {"assistant.task.status": "aborted"})
             mark_span_error(root_span, error_code="cancelled")
         elif isinstance(exc, (PersistenceError, FatalExecutionError)):
             code = _safe_task_error_code(exc.failure.code)

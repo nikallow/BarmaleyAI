@@ -28,15 +28,19 @@ _log = logging.getLogger(__name__)
 _gateway_request = ContextVar("litellm_request", default=False)
 _GATEWAY_ERROR_CODES = frozenset(
     {
+        "budget_exceeded",
         "deadline_exceeded",
+        "gateway_forbidden",
         "gateway_rate_limit",
         "gateway_rejected",
+        "gateway_unauthorized",
         "gateway_unavailable",
         "invalid_embedding",
         "invalid_model_response",
         "token_counter_unavailable",
     }
 )
+_MAX_ERROR_BODY_BYTES = 64 * 1024
 
 
 def _tracer() -> Tracer:
@@ -161,13 +165,52 @@ def _parse_embedding_payload(data: Object, space: str) -> Embedding:
     return Embedding(space, tuple(values))
 
 
+def _is_confirmed_budget_exceeded(raw_body: bytes) -> bool:
+    try:
+        parsed = parse_json(raw_body.decode("utf-8"), max_bytes=_MAX_ERROR_BODY_BYTES)
+    except UnicodeDecodeError, ValueError:
+        return False
+
+    if not isinstance(parsed, dict):
+        return False
+
+    error = parsed.get("error")
+    if not isinstance(error, dict):
+        return False
+
+    return error.get("type") == "budget_exceeded" or error.get("code") == "budget_exceeded"
+
+
+async def _read_bounded_bytes(response: httpx.Response, *, max_bytes: int) -> bytearray | None:
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(body) + len(chunk) > max_bytes:
+            return None
+        body.extend(chunk)
+
+    return body
+
+
 async def _read_gateway_response(response: httpx.Response) -> bytearray:
-    if response.status_code in {401, 403, 400, 404, 422}:
+    if response.status_code == 401:
+        msg = "gateway_unauthorized"
+        raise AssistantError(msg, "LiteLLM rejected authentication")
+    if response.status_code == 403:
+        msg = "gateway_forbidden"
+        raise AssistantError(msg, "LiteLLM denied access")
+    if response.status_code in {400, 422, 429}:
+        error_body = await _read_bounded_bytes(response, max_bytes=_MAX_ERROR_BODY_BYTES)
+        if error_body is not None and _is_confirmed_budget_exceeded(bytes(error_body)):
+            msg = "budget_exceeded"
+            raise AssistantError(msg, "LiteLLM budget exceeded")
+        if response.status_code == 429:
+            msg = "gateway_rate_limit"
+            raise UnavailableError(msg, "LiteLLM rate limit reached")
         msg = "gateway_rejected"
         raise AssistantError(msg, "LiteLLM rejected the request")
-    if response.status_code == 429:
-        msg = "gateway_rate_limit"
-        raise UnavailableError(msg, "LiteLLM rate limit or budget rejection")
+    if response.status_code == 404:
+        msg = "gateway_rejected"
+        raise AssistantError(msg, "LiteLLM rejected the request")
     if response.status_code != 200:
         msg = "gateway_unavailable"
         raise UnavailableError(msg, "LiteLLM request failed")

@@ -28,10 +28,13 @@ services:
       UPSTREAM_CHAT_BASE_URL: ${UPSTREAM_CHAT_BASE_URL:?Set upstream URL in deploy/.env}
       UPSTREAM_CHAT_MODEL: ${UPSTREAM_CHAT_MODEL:?Set upstream model in deploy/.env}
       UPSTREAM_CHAT_API_KEY: ${UPSTREAM_CHAT_API_KEY:?Set upstream key in deploy/.env}
+      UPSTREAM_EMBEDDING_BASE_URL: ${UPSTREAM_EMBEDDING_BASE_URL:-}
+      UPSTREAM_EMBEDDING_MODEL: ${UPSTREAM_EMBEDDING_MODEL:-}
+      UPSTREAM_EMBEDDING_API_KEY: ${UPSTREAM_EMBEDDING_API_KEY:-}
     ports:
       - "127.0.0.1:4000:4000"
     volumes:
-      - ./deploy/litellm/config.yaml:/app/config.yaml:ro,Z
+      - ${LITELLM_CONFIG_PATH:-./deploy/litellm/config.yaml}:/app/config.yaml:ro,Z
     depends_on:
       postgres:
         condition: service_healthy

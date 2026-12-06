@@ -12,8 +12,11 @@ from assistant.tracing import get_tracer, mark_span_error, safe_span, sanitize_c
 
 _MEMORY_ERROR_CODES = frozenset(
     {
+        "budget_exceeded",
+        "gateway_forbidden",
         "gateway_rate_limit",
         "gateway_rejected",
+        "gateway_unauthorized",
         "gateway_unavailable",
         "invalid_embedding",
         "invalid_model_response",

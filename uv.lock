@@ -2,6 +2,14 @@ version = 1
 revision = 5
 requires-python = "==3.14.10"
 
+[options]
+prerelease-mode = "disallow"
+
+[options.prerelease-package]
+opentelemetry-exporter-http-transport = "allow"
+opentelemetry-exporter-otlp-common = "allow"
+opentelemetry-semantic-conventions = "allow"
+
 [[package]]
 name = "annotated-types"
 version = "0.8.0"
@@ -46,6 +54,7 @@ dependencies = [
     { name = "pgvector" },
     { name = "psycopg", extra = ["binary"] },
     { name = "psycopg-pool" },
+    { name = "requests" },
 ]
 
 [package.dev-dependencies]
@@ -65,6 +74,7 @@ requires-dist = [
     { name = "pgvector" },
     { name = "psycopg", extras = ["binary"] },
     { name = "psycopg-pool" },
+    { name = "requests" },
 ]
 
 [package.metadata.requires-dev]

@@ -16,10 +16,13 @@ from assistant.tracing import get_tracer, mark_span_error, safe_span, sanitize_c
 
 _LOOP_ERROR_CODES = frozenset(
     {
+        "budget_exceeded",
         "context_too_large",
         "deadline_exceeded",
+        "gateway_forbidden",
         "gateway_rate_limit",
         "gateway_rejected",
+        "gateway_unauthorized",
         "gateway_unavailable",
         "invalid_model_response",
         "invalid_tool_result",

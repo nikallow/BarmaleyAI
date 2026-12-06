@@ -49,7 +49,10 @@ _USER_ERRORS = {
     "workspace_mismatch",
 }
 _EMBEDDING_ERRORS = {
+    "budget_exceeded",
+    "gateway_forbidden",
     "gateway_rejected",
+    "gateway_unauthorized",
     "gateway_unavailable",
     "gateway_rate_limit",
     "invalid_embedding",

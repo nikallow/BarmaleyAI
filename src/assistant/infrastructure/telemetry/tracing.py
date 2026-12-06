@@ -1,10 +1,12 @@
 import importlib.metadata
 import logging
+import os
 import threading
 from collections.abc import Callable, Sequence
 from time import monotonic
-from typing import override
+from typing import Literal, override
 
+import requests
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http import Compression
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -18,6 +20,18 @@ _log = logging.getLogger(__name__)
 _SERVICE_NAME = "barmaley-ai"
 _SERVICE_NAMESPACE = "barmaley"
 _EXPORT_FAILURE_LOG_INTERVAL_SECONDS = 60.0
+_UNSUPPORTED_OTLP_ENV_VARS = (
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "OTEL_EXPORTER_OTLP_CERTIFICATE",
+    "OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE",
+    "OTEL_EXPORTER_OTLP_CLIENT_KEY",
+    "OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY",
+    "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",
+    "OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE",
+)
+
+type _BoundedOutcome = Literal["ok", "false", "timeout", "error"]
 
 _STATE_LOCK = threading.Lock()
 _ACTIVE_HANDLES: list[TracingHandle] = []
@@ -134,23 +148,29 @@ class DiagnosticSpanExporter(SpanExporter):
         self._inner.shutdown()
 
 
-def _run_bounded(action: Callable[[], object], *, timeout_seconds: float, name: str) -> bool:
+def _run_bounded(action: Callable[[], object], *, timeout_seconds: float, name: str) -> _BoundedOutcome:
     if timeout_seconds <= 0:
-        return False
+        return "timeout"
 
-    failed = False
+    outcome: _BoundedOutcome = "ok"
 
     def target() -> None:
-        nonlocal failed
+        nonlocal outcome
         try:
-            action()
+            result = action()
         except OSError, TimeoutError, ValueError, RuntimeError:
-            failed = True
+            outcome = "error"
+        else:
+            if result is False:
+                outcome = "false"
 
     thread = threading.Thread(target=target, name=name, daemon=True)
     thread.start()
     thread.join(timeout_seconds)
-    return not thread.is_alive() and not failed
+    if thread.is_alive():
+        return "timeout"
+
+    return outcome
 
 
 class TracingHandle:
@@ -192,21 +212,57 @@ class TracingHandle:
         deadline = monotonic() + budget
         flush_budget = min(1.0, budget * 0.5)
         if flush_budget > 0:
-            flushed = _run_bounded(
+            flush_outcome = _run_bounded(
                 lambda: provider.force_flush(timeout_millis=max(1, int(flush_budget * 1000))),
                 timeout_seconds=flush_budget,
                 name="otel-force-flush",
             )
-            if not flushed:
+            if flush_outcome == "timeout":
                 _log.warning("trace_flush_timeout", extra={"error_code": "trace_flush_timeout"})
+            elif flush_outcome == "false":
+                _log.warning("trace_flush_failed", extra={"error_code": "trace_flush_failed"})
+            elif flush_outcome == "error":
+                _log.warning("trace_flush_failed", extra={"error_code": "trace_flush_error"})
 
         if exporter is not None:
             exporter.begin_shutdown()
 
-        remaining = max(0.05, deadline - monotonic())
-        closed = _run_bounded(provider.shutdown, timeout_seconds=remaining, name="otel-shutdown")
-        if not closed:
+        remaining = max(0.0, deadline - monotonic())
+        shutdown_outcome = _run_bounded(provider.shutdown, timeout_seconds=remaining, name="otel-shutdown")
+        if shutdown_outcome == "timeout":
             _log.warning("trace_shutdown_timeout", extra={"error_code": "trace_shutdown_timeout"})
+        elif shutdown_outcome in {"false", "error"}:
+            _log.warning("trace_shutdown_failed", extra={"error_code": "trace_shutdown_error"})
+
+
+def create_otlp_exporter(otlp_endpoint: str) -> OTLPSpanExporter:
+    """Create an isolated OTLP/HTTP protobuf SpanExporter with trust_env disabled.
+
+    Returns:
+        Configured OTLPSpanExporter using a dedicated non-ambient requests.Session.
+
+    Raises:
+        ValueError: If unsupported ambient OTLP exporter environment variables are set.
+    """
+    if any(os.environ.get(name) for name in _UNSUPPORTED_OTLP_ENV_VARS):
+        msg = "Unsupported ambient OTLP exporter environment variables are configured"
+        raise ValueError(msg)
+
+    traces_endpoint = f"{otlp_endpoint.rstrip('/')}/v1/traces"
+    session = requests.Session()
+    session.trust_env = False
+
+    try:
+        return OTLPSpanExporter(
+            endpoint=traces_endpoint,
+            headers={"content-type": "application/x-protobuf"},
+            timeout=3.0,
+            compression=Compression.NoCompression,
+            session=session,
+        )
+    except BaseException:
+        session.close()
+        raise
 
 
 def configure_tracing(otlp_endpoint: str | None) -> TracingHandle:
@@ -222,13 +278,7 @@ def configure_tracing(otlp_endpoint: str | None) -> TracingHandle:
         if _ACTIVE_HANDLES:
             return _ACTIVE_HANDLES[0]
 
-        traces_endpoint = f"{otlp_endpoint.rstrip('/')}/v1/traces"
-        raw_exporter = OTLPSpanExporter(
-            endpoint=traces_endpoint,
-            headers={"content-type": "application/x-protobuf"},
-            timeout=3.0,
-            compression=Compression.NoCompression,
-        )
+        raw_exporter = create_otlp_exporter(otlp_endpoint)
         exporter = DiagnosticSpanExporter(raw_exporter)
         processor = BatchSpanProcessor(
             exporter,

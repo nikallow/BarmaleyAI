@@ -11,8 +11,7 @@ from typing import override
 from uuid import UUID, uuid4
 
 import httpx
-from opentelemetry.exporter.otlp.proto.http import Compression
-from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+import pytest
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
 from assistant.agent.context import ContextBuilder, ContextLimits
@@ -29,7 +28,12 @@ from assistant.domain.tools import EffectIntent, KnownEffectStatus, OperationRes
 from assistant.extensions.unavailable import UnavailableExtensions
 from assistant.infrastructure.litellm.gateway import LiteLLMGateway
 from assistant.infrastructure.telemetry.logging import configure_logging
-from assistant.infrastructure.telemetry.tracing import DiagnosticSpanExporter, TracingHandle, create_tracer_provider
+from assistant.infrastructure.telemetry.tracing import (
+    DiagnosticSpanExporter,
+    TracingHandle,
+    create_otlp_exporter,
+    create_tracer_provider,
+)
 from assistant.tools.dispatcher import ToolDispatcher
 from assistant.tools.ports import EffectObserver
 from assistant.tracing import use_tracer_provider
@@ -389,12 +393,7 @@ def _run_worker_turn(
     gw_handler: Callable[[httpx.Request], httpx.Response],
     log_level: str = "INFO",
 ) -> tuple[list[TerminalStatus], list[dict[str, object]], str]:
-    raw_exporter = OTLPSpanExporter(
-        endpoint=f"{base_url}/v1/traces",
-        headers={"content-type": "application/x-protobuf"},
-        timeout=3.0,
-        compression=Compression.NoCompression,
-    )
+    raw_exporter = create_otlp_exporter(base_url)
     exporter = DiagnosticSpanExporter(raw_exporter)
     processor = BatchSpanProcessor(
         exporter,
@@ -543,3 +542,37 @@ def test_otlp_export_failure_does_not_fail_worker_and_logs_safe_event() -> None:
     assert "/v1/traces" not in raw_logs
     assert "MARKER_COLLECTOR_ERROR_BODY" not in raw_logs
     assert "Traceback" not in raw_logs
+
+
+def test_otlp_exporter_ignores_ambient_proxy_and_traces_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:1/wrong")
+
+    def gw_transport(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/utils/token_counter":
+            return httpx.Response(200, json={"total_tokens": 40})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
+
+    with _local_otlp_server() as (base_url, received):
+        scope = Scope("owner-1", uuid4(), 89, _AUTH)
+        job = TurnJob(scope, "cli", "hello", datetime.now(UTC) + timedelta(minutes=5))
+        finished, _, _ = _run_worker_turn(
+            base_url=base_url,
+            job=job,
+            file_marker="unused",
+            gw_handler=gw_transport,
+        )
+
+    assert finished == ["completed"]
+    assert received
+    all_services, all_spans, _ = _collect_exported_payload(received)
+    assert "barmaley-ai" in all_services
+    assert "assistant.turn" in {name for name, _, _ in all_spans}

@@ -122,6 +122,18 @@ def otlp_traces_endpoint(base_endpoint: str) -> str:
     return f"{cleaned}/v1/traces"
 
 
+_UNSUPPORTED_OTLP_ENV_VARS = (
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "OTEL_EXPORTER_OTLP_CERTIFICATE",
+    "OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE",
+    "OTEL_EXPORTER_OTLP_CLIENT_KEY",
+    "OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY",
+    "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",
+    "OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE",
+)
+
+
 def _otlp_endpoint(env: Mapping[str, str]) -> str | None:
     raw = env.get("OTEL_EXPORTER_OTLP_ENDPOINT", "")
     if not raw:
@@ -129,18 +141,25 @@ def _otlp_endpoint(env: Mapping[str, str]) -> str | None:
     if raw != raw.strip() or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
         msg = "OTEL_EXPORTER_OTLP_ENDPOINT must not contain whitespace or control characters"
         raise TracingConfigurationError(msg)
-
-    parsed = urlsplit(raw)
-    has_credentials = parsed.username is not None or parsed.password is not None
-    if parsed.scheme not in {"http", "https"} or parsed.hostname in {None, ""} or has_credentials:
-        msg = "OTEL_EXPORTER_OTLP_ENDPOINT must be a valid http(s) URL without credentials"
+    if any(env.get(name) for name in _UNSUPPORTED_OTLP_ENV_VARS):
+        msg = "Unsupported ambient OTLP exporter environment variables are configured"
         raise TracingConfigurationError(msg)
 
     try:
+        parsed = urlsplit(raw)
+        hostname = parsed.hostname
+        username = parsed.username
+        password = parsed.password
         port = parsed.port
     except ValueError as exc:
-        msg = "Invalid port in OTEL_EXPORTER_OTLP_ENDPOINT"
+        msg = "OTEL_EXPORTER_OTLP_ENDPOINT must be a valid http(s) URL without credentials"
         raise TracingConfigurationError(msg) from exc
+
+    has_credentials = username is not None or password is not None
+    if parsed.scheme not in {"http", "https"} or hostname in {None, ""} or has_credentials:
+        msg = "OTEL_EXPORTER_OTLP_ENDPOINT must be a valid http(s) URL without credentials"
+        raise TracingConfigurationError(msg)
+
     if port is not None and not (1 <= port <= 65535):
         msg = "OTEL_EXPORTER_OTLP_ENDPOINT port must be between 1 and 65535"
         raise TracingConfigurationError(msg)

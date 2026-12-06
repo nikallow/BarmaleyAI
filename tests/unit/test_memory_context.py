@@ -52,6 +52,11 @@ class _Store(ContextStore, MemoryStore):
         return (MemoryHit(uuid4(), self.memory_content, 0.1),)
 
     @override
+    async def replay_remember(self, request: RequestKey, *, seq: int, visibility: Visibility) -> MemoryRecord | None:
+        del request, seq, visibility
+        return None
+
+    @override
     async def reserve_remember(
         self, request: RequestKey, source: MessageRef, visibility: Visibility, *, embedding_space: str
     ) -> str | MemoryRecord:

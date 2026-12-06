@@ -23,13 +23,13 @@ from assistant.channels.delivery import DeliverySender
 from assistant.config import Settings, load_settings
 from assistant.domain.errors import AssistantError, FatalExecutionError, UnavailableError
 from assistant.domain.time import Deadline
-from assistant.extensions.mcp import MCPAdapter, MCPEnabledExtensions
 from assistant.extensions.unavailable import UnavailableExtensions
 from assistant.infrastructure.docker.mcp import DEFAULT_ALLOWED_TOOLS, DEFAULT_SERVER_ID, DockerMCPRuntime
 from assistant.infrastructure.docker.runtime import ContainerLimits, DockerContainerRuntime
 from assistant.infrastructure.docker.workspace import DockerWorkspaceBackend
 from assistant.infrastructure.litellm.gateway import LiteLLMGateway
 from assistant.infrastructure.local_lock import daemon_lock
+from assistant.infrastructure.mcp import MCPAdapter, MCPEnabledExtensions
 from assistant.infrastructure.postgres.pool import PostgresPool
 from assistant.infrastructure.postgres.store import PostgresStore
 from assistant.infrastructure.telegram.transport import TelegramTransport

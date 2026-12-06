@@ -41,6 +41,8 @@ development-базу с pgvector.
 ASSISTANT_LOG_LEVEL=DEBUG mise run serve 2> >(jq .)
 ```
 
+При заданной переменной `OTEL_EXPORTER_OTLP_ENDPOINT` (по умолчанию `http://127.0.0.1:4318`) приложение экспортирует трассировки по OTLP/HTTP protobuf на `/v1/traces` и добавляет `trace_id` и `span_id` в JSON-логи. После запуска сервисов (`mise run up`, `mise run check-config`, `mise run serve`) и выполнения запроса в отдельном терминале (`mise run chat`) трассировки сервиса `barmaley-ai` доступны в Jaeger UI по адресу `http://127.0.0.1:16686`. Пустое значение `OTEL_EXPORTER_OTLP_ENDPOINT` отключает экспорт.
+
 Состояние интеграций описано в [архитектуре реализации](docs/implementation.md).
 
 ## Telegram

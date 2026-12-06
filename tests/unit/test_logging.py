@@ -14,6 +14,9 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from assistant import bootstrap
 from assistant.application.ports import WorkerQueue
@@ -35,6 +38,7 @@ from assistant.domain.tools import (
     EffectObservation,
     KnownEffectStatus,
     OperationResult,
+    ToolResult,
     WorkspaceRequest,
 )
 from assistant.extensions.unavailable import UnavailableExtensions
@@ -43,28 +47,40 @@ from assistant.infrastructure.docker.runtime import ContainerLimits, DockerConta
 from assistant.infrastructure.docker.workspace import DockerWorkspaceBackend
 from assistant.infrastructure.litellm.gateway import LiteLLMGateway
 from assistant.infrastructure.telemetry.logging import configure_logging
+from assistant.infrastructure.telemetry.tracing import DiagnosticSpanExporter
 from assistant.log_context import bind_log_context, current_log_context
 from assistant.tools.dispatcher import ToolDispatcher
 from assistant.tools.ports import EffectObserver
+from assistant.tracing import use_tracer_provider
 
 _AUTH = Authorization("ws-1", frozenset({"file.write", "reminder.write"}), "1", "1")
 
 
 @contextmanager
 def _capture_logs(level: str = "DEBUG") -> Generator[StringIO]:
+    root_logger = logging.getLogger()
     assistant_logger = logging.getLogger("assistant")
+    old_root_handlers = list(root_logger.handlers)
+    old_root_level = root_logger.level
     old_handlers = list(assistant_logger.handlers)
     old_level = assistant_logger.level
+    old_propagate = assistant_logger.propagate
     stream = StringIO()
 
     configure_logging(level, stream=stream)
     try:
         yield stream
     finally:
+        root_logger.handlers.clear()
+        for handler in old_root_handlers:
+            root_logger.addHandler(handler)
+        root_logger.setLevel(old_root_level)
+
         assistant_logger.handlers.clear()
         for handler in old_handlers:
             assistant_logger.addHandler(handler)
         assistant_logger.setLevel(old_level)
+        assistant_logger.propagate = old_propagate
 
 
 def _parse_records(stream: StringIO) -> list[dict[str, object]]:
@@ -187,9 +203,13 @@ def test_json_format_types_utc_allowlist_and_sanitization() -> None:
 def test_json_format_rejects_nan_infinity_and_filters_levels_to_stderr(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    root_logger = logging.getLogger()
     assistant_logger = logging.getLogger("assistant")
+    old_root_handlers = list(root_logger.handlers)
+    old_root_level = root_logger.level
     old_handlers = list(assistant_logger.handlers)
     old_level = assistant_logger.level
+    old_propagate = assistant_logger.propagate
 
     configure_logging("WARNING")
     try:
@@ -203,10 +223,16 @@ def test_json_format_rejects_nan_infinity_and_filters_levels_to_stderr(
         log.error("task_aborted", extra={"duration_ms": float("inf"), "error_code": "store_unavailable"})
         logging.getLogger("httpx").warning("external_warning_ignored")
     finally:
+        root_logger.handlers.clear()
+        for handler in old_root_handlers:
+            root_logger.addHandler(handler)
+        root_logger.setLevel(old_root_level)
+
         assistant_logger.handlers.clear()
         for handler in old_handlers:
             assistant_logger.addHandler(handler)
         assistant_logger.setLevel(old_level)
+        assistant_logger.propagate = old_propagate
 
     captured = capsys.readouterr()
     assert not captured.out
@@ -471,7 +497,8 @@ def test_worker_empty_poll_emits_no_idle_spam() -> None:
             return _parse_records(stream)
 
     records = asyncio.run(run())
-    assert [r["event"] for r in records] == ["worker_started", "worker_recovery_completed"]
+    assert [r["event"] for r in records] == ["worker_started", "worker_recovery_completed", "worker_ready"]
+    assert records[2]["status"] == "ready"
 
 
 def test_gateway_logs_usage_token_counter_embeddings_and_wire_errors() -> None:
@@ -976,5 +1003,269 @@ def test_secrets_excluded_from_bootstrap_errors_and_lifecycle_events(
         assert bootstrap.main() == 0
         ok_records = _parse_records(ok_stream)
 
-    assert [r["event"] for r in ok_records] == ["daemon_starting", "daemon_ready", "daemon_stopping", "daemon_stopped"]
+    assert [r["event"] for r in ok_records] == [
+        "daemon_starting",
+        "daemon_initialized",
+        "daemon_stopping",
+        "daemon_stopped",
+    ]
     assert ok_records[1]["status"] == "ready"
+
+
+@contextmanager
+def _restore_logging_state() -> Generator[None]:
+    root_logger = logging.getLogger()
+    assistant_logger = logging.getLogger("assistant")
+    old_root = (list(root_logger.handlers), root_logger.level)
+    old_assistant = (list(assistant_logger.handlers), assistant_logger.level, assistant_logger.propagate)
+    old_last_resort = logging.lastResort
+    try:
+        yield
+    finally:
+        logging.lastResort = old_last_resort
+        root_logger.handlers.clear()
+        for handler in old_root[0]:
+            root_logger.addHandler(handler)
+        root_logger.setLevel(old_root[1])
+
+        assistant_logger.handlers.clear()
+        for handler in old_assistant[0]:
+            assistant_logger.addHandler(handler)
+        assistant_logger.setLevel(old_assistant[1])
+        assistant_logger.propagate = old_assistant[2]
+
+
+def test_configure_logging_controls_root_last_resort_children_and_repeats(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bot_marker = "MARKER_BOT_CREDENTIAL_IN_THIRD_PARTY_LOG"
+    captured_existing = StringIO()
+    existing_handler = logging.StreamHandler(captured_existing)
+    last_resort_stream = StringIO()
+
+    with _restore_logging_state():
+        root_logger = logging.getLogger()
+        assistant_logger = logging.getLogger("assistant")
+        logging.lastResort = logging.StreamHandler(last_resort_stream)
+
+        root_logger.handlers.clear()
+        configure_logging("INFO")
+
+        root_logger.addHandler(existing_handler)
+        configure_logging("INFO")
+        configure_logging("DEBUG")
+
+        assert len(root_logger.handlers) == 1
+        assert not assistant_logger.handlers
+
+        for third_party in (
+            "httpx",
+            "httpcore",
+            "httpcore.http11",
+            "psycopg",
+            "psycopg.pool",
+            "mcp",
+            "asyncio",
+            "opentelemetry",
+            "opentelemetry.exporter.otlp.proto.http.trace_exporter",
+            "requests",
+            "urllib3",
+            "urllib3.connectionpool",
+        ):
+            logging.getLogger(third_party).warning("leak %s", bot_marker)
+        logging.getLogger().warning("root leak %s", bot_marker)
+
+        logging.getLogger("assistant.test.once").info("daemon_initialized", extra={"status": "ready"})
+
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert not last_resort_stream.getvalue()
+    assert not captured_existing.getvalue()
+    assert bot_marker not in captured.err
+
+    lines = [line for line in captured.err.splitlines() if line]
+    assert len(lines) == 1
+    raw_record: object = json.loads(lines[0])
+    assert isinstance(raw_record, dict)
+    record = {str(key): value for key, value in raw_record.items()}
+    assert record["event"] == "daemon_initialized"
+    assert record["status"] == "ready"
+
+
+def test_diagnostic_span_exporter_logs_safe_rate_limited_failure() -> None:
+    export_url = "https://collector.example:4318/v1/traces?auth=MARKER_EXPORT_URL"
+
+    class _FailingExporter(SpanExporter):
+        @override
+        def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+            _ = spans
+            msg = f"Failed connecting to {export_url}"
+            raise OSError(msg)
+
+        @override
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            _ = timeout_millis
+            return True
+
+        @override
+        def shutdown(self) -> None:
+            return None
+
+    exporter = DiagnosticSpanExporter(_FailingExporter(), failure_log_interval=60.0)
+    with _capture_logs("WARNING") as stream:
+        exporter.export(())
+        exporter.export(())
+
+    raw = stream.getvalue()
+    assert export_url not in raw
+    assert "Traceback" not in raw
+    records = _parse_records(stream)
+    assert len(records) == 1
+    assert records[0]["event"] == "trace_export_failed"
+    assert records[0]["error_code"] == "export_connection_error"
+
+
+def test_worker_ready_is_omitted_on_guard_recovery_or_blocked_failure() -> None:
+    @asynccontextmanager
+    async def failing_guard() -> AsyncGenerator[WorkerQueue]:
+        msg = "worker_running"
+        raise PersistenceError(msg, "Lock busy")
+        yield _QueueStub([])
+
+    class _FailingStore(_WorkerStoreStub):
+        def __init__(self, *, guard_fails: bool = False, recover_fails: bool = False) -> None:
+            super().__init__([])
+            self._guard_fails = guard_fails
+            self._recover_fails = recover_fails
+
+        @asynccontextmanager
+        @override
+        async def worker_guard(self) -> AsyncGenerator[WorkerQueue]:
+            if self._guard_fails:
+                async with failing_guard() as queue:
+                    yield queue
+                return
+
+            class _RecoverQueue(_QueueStub):
+                @staticmethod
+                @override
+                async def recover() -> None:
+                    if recover_fails:
+                        msg = "store_unavailable"
+                        raise PersistenceError(msg, "Recovery failed")
+
+            recover_fails = self._recover_fails
+            yield _RecoverQueue([])
+
+    async def run_guard_failure() -> list[dict[str, object]]:
+        worker = Worker(
+            _FailingStore(guard_fails=True),
+            _TurnExecutorStub(lambda: TurnResult(Transcript((TextMessage("user", "a"), AssistantMessage("b"))))),
+            _UnusedEffectExecutor(),
+            owner_id="owner-1",
+            authorization=_AUTH,
+        )
+        with _capture_logs("INFO") as stream:
+            with pytest.raises(PersistenceError):
+                await worker.run()
+            return _parse_records(stream)
+
+    async def run_recovery_failure() -> list[dict[str, object]]:
+        worker = Worker(
+            _FailingStore(recover_fails=True),
+            _TurnExecutorStub(lambda: TurnResult(Transcript((TextMessage("user", "a"), AssistantMessage("b"))))),
+            _UnusedEffectExecutor(),
+            owner_id="owner-1",
+            authorization=_AUTH,
+        )
+        with _capture_logs("INFO") as stream:
+            with pytest.raises(PersistenceError):
+                await worker.run()
+            return _parse_records(stream)
+
+    async def run_blocked() -> list[dict[str, object]]:
+        worker = Worker(
+            _WorkerStoreStub([]),
+            _TurnExecutorStub(lambda: TurnResult(Transcript((TextMessage("user", "a"), AssistantMessage("b"))))),
+            _UnusedEffectExecutor(),
+            owner_id="owner-1",
+            authorization=_AUTH,
+            is_blocked=lambda: "Leftover containers present",
+        )
+        with _capture_logs("INFO") as stream:
+            task = asyncio.create_task(worker.run())
+            try:
+                await asyncio.sleep(0.05)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            return _parse_records(stream)
+
+    guard_events = [r["event"] for r in asyncio.run(run_guard_failure())]
+    assert "worker_ready" not in guard_events
+
+    recovery_events = [r["event"] for r in asyncio.run(run_recovery_failure())]
+    assert "worker_started" in recovery_events
+    assert "worker_ready" not in recovery_events
+
+    blocked_events = [r["event"] for r in asyncio.run(run_blocked())]
+    assert "agent_worker_blocked" in blocked_events
+    assert "worker_ready" not in blocked_events
+
+
+def test_untrusted_tool_result_code_is_sanitized_in_logs_and_spans() -> None:
+    untrusted_marker = "sensitive_marker_abc123"
+    scope = _scope(88)
+
+    class _UntrustedCodeWorkspace(_StubWorkspace):
+        @staticmethod
+        @override
+        async def execute(
+            scope: Scope,
+            request: WorkspaceRequest,
+            *,
+            deadline: Deadline,
+            observe: EffectObserver | None = None,
+        ) -> OperationResult:
+            _ = (scope, request, deadline, observe)
+            return OperationResult(
+                "failed",
+                {"code": untrusted_marker, "message": "Backend returned sensitive code"},
+                cleanup="confirmed",
+            )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    dispatcher = ToolDispatcher(
+        _UntrustedCodeWorkspace(),
+        UnavailableExtensions(),
+        _UnusedReminders(),
+        _StubProposalStore(),
+        _StubJournal(),
+    )
+
+    async def run() -> tuple[ToolResult, list[dict[str, object]], str]:
+        with _capture_logs("DEBUG") as stream, use_tracer_provider(provider):
+            res = await dispatcher.invoke(
+                scope,
+                ToolCall("call-1", "file_read", encode_json({"path": "notes.txt"})),
+                ExtensionState(),
+                deadline=Deadline.after(5),
+            )
+            return res, _parse_records(stream), stream.getvalue()
+
+    result, records, raw_logs = asyncio.run(run())
+    assert result.status == "failed"
+    assert result.content.get("code") == untrusted_marker
+    assert untrusted_marker not in raw_logs
+
+    finished = next(r for r in records if r["event"] == "tool_call_finished")
+    assert finished["error_code"] == "tool_error"
+
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 1
+    attrs = dict(spans[0].attributes or {})
+    assert attrs["assistant.error.code"] == "tool_error"
+    assert untrusted_marker not in str(attrs)

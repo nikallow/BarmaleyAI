@@ -11,11 +11,19 @@ from pathlib import Path
 from typing import Literal, Protocol
 from uuid import uuid4
 
-from assistant.domain.errors import FatalExecutionError, UnavailableError
+from opentelemetry.trace import Tracer
+
+from assistant.domain.errors import AssistantError, FatalExecutionError, UnavailableError
 from assistant.domain.json import Object, object_value, parse_json
 from assistant.domain.time import Deadline
+from assistant.tracing import get_tracer, mark_span_error, safe_span, set_span_attributes
 
 _log = logging.getLogger(__name__)
+
+
+def _tracer() -> Tracer:
+    return get_tracer("assistant.infrastructure.docker.runtime")
+
 
 SANDBOX_LABEL = "barmaley.sandbox=true"
 WORKSPACE_CONTAINER_PREFIX = "barmaley-sbx-"
@@ -811,9 +819,7 @@ class DockerContainerRuntime:
         body_exc: BaseException | None = None
 
         try:
-            create_result = await run_bounded_docker_command(create_argv, deadline=effective, env=pinned_env)
-
-            self._check_create_result(create_result, effective)
+            create_result = await self._create_prepared_container(create_argv, effective, pinned_env, profile.mode)
             created = True
 
             async with asyncio.timeout(effective.require()):
@@ -825,8 +831,39 @@ class DockerContainerRuntime:
             needs_cleanup, create_interrupted = create_cleanup_requirements(create_result, created=created)
             if needs_cleanup:
                 await self._cleanup_after_prepare(
-                    docker_host, container_name, pinned_env, body_exc, interrupted_create=create_interrupted
+                    docker_host,
+                    container_name,
+                    pinned_env,
+                    body_exc,
+                    interrupted_create=create_interrupted,
+                    profile_mode=profile.mode,
                 )
+
+    async def _create_prepared_container(
+        self,
+        create_argv: list[str],
+        effective: Deadline,
+        pinned_env: Mapping[str, str],
+        profile_mode: Literal["workspace_read", "workspace_write", "mcp"],
+    ) -> DockerCommandResult:
+        with safe_span(_tracer(), "docker.create", attributes={"assistant.docker.profile": profile_mode}) as span:
+            try:
+                create_result = await run_bounded_docker_command(create_argv, deadline=effective, env=pinned_env)
+                self._check_create_result(create_result, effective)
+            except TimeoutError:
+                set_span_attributes(span, {"assistant.docker.created": False})
+                mark_span_error(span, error_code="timeout")
+                raise
+            except AssistantError as exc:
+                set_span_attributes(span, {"assistant.docker.created": False})
+                mark_span_error(span, error_code=exc.failure.code)
+                raise
+            except asyncio.CancelledError:
+                set_span_attributes(span, {"assistant.docker.created": False})
+                mark_span_error(span, error_code="cancelled")
+                raise
+            set_span_attributes(span, {"assistant.docker.created": True})
+            return create_result
 
     def _check_create_result(self, result: DockerCommandResult, effective: Deadline) -> None:
         create_rc, _, create_err, create_timed_out = result
@@ -854,37 +891,56 @@ class DockerContainerRuntime:
         body_exc: BaseException | None,
         *,
         interrupted_create: bool,
+        profile_mode: Literal["workspace_read", "workspace_write", "mcp"] = "workspace_read",
     ) -> None:
-        cleanup_task = asyncio.create_task(
-            cleanup_docker_container(
-                self._docker_bin,
-                container_name,
-                docker_host=docker_host,
-                budget=self._limits.cleanup_timeout,
-                env=docker_env,
-                interrupted_create=interrupted_create,
+        with safe_span(_tracer(), "docker.cleanup", attributes={"assistant.docker.profile": profile_mode}) as span:
+            cleanup_task = asyncio.create_task(
+                cleanup_docker_container(
+                    self._docker_bin,
+                    container_name,
+                    docker_host=docker_host,
+                    budget=self._limits.cleanup_timeout,
+                    env=docker_env,
+                    interrupted_create=interrupted_create,
+                )
             )
-        )
-        cancelled_during_cleanup = False
+            cancelled_during_cleanup = False
 
-        while not cleanup_task.done():
-            try:
-                await asyncio.shield(cleanup_task)
-            except asyncio.CancelledError:
-                cancelled_during_cleanup = True
+            while not cleanup_task.done():
+                try:
+                    await asyncio.shield(cleanup_task)
+                except asyncio.CancelledError:
+                    cancelled_during_cleanup = True
 
-        cleanup_result = cleanup_task.result()
+            cleanup_result = cleanup_task.result()
 
-        if not cleanup_result.confirmed:
-            reason = f"Cleanup unconfirmed for container {container_name}: {cleanup_result.reason}"
-            self.mark_blocked(reason, error_code="cleanup_unconfirmed")
+            if not cleanup_result.confirmed:
+                reason = f"Cleanup unconfirmed for container {container_name}: {cleanup_result.reason}"
+                self.mark_blocked(reason, error_code="cleanup_unconfirmed")
+                set_span_attributes(
+                    span,
+                    {
+                        "assistant.cleanup.status": "unconfirmed",
+                        "assistant.docker.cancelled": cancelled_during_cleanup,
+                        "assistant.docker.blocked": True,
+                    },
+                )
+                mark_span_error(span, error_code="cleanup_unconfirmed")
 
-            if isinstance(body_exc, asyncio.CancelledError):
-                return
-            if cancelled_during_cleanup:
+                if isinstance(body_exc, asyncio.CancelledError):
+                    return
+                if cancelled_during_cleanup:
+                    raise asyncio.CancelledError
+                msg = "cleanup_unconfirmed"
+                raise FatalExecutionError(msg, reason) from body_exc
+
+            set_span_attributes(
+                span,
+                {
+                    "assistant.cleanup.status": "confirmed",
+                    "assistant.docker.cancelled": cancelled_during_cleanup,
+                    "assistant.docker.blocked": self._blocked,
+                },
+            )
+            if cancelled_during_cleanup and not isinstance(body_exc, asyncio.CancelledError):
                 raise asyncio.CancelledError
-            msg = "cleanup_unconfirmed"
-            raise FatalExecutionError(msg, reason) from body_exc
-
-        if cancelled_during_cleanup and not isinstance(body_exc, asyncio.CancelledError):
-            raise asyncio.CancelledError

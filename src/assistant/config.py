@@ -57,6 +57,7 @@ class Settings:
     log_level: str
     otlp_endpoint: str | None
     telegram_configuration_invalid: bool = False
+    otlp_configuration_invalid: bool = False
 
 
 def _required(env: Mapping[str, str], key: str) -> str:
@@ -107,6 +108,77 @@ class TelegramConfigurationError(ValueError):
     pass
 
 
+class TracingConfigurationError(ValueError):
+    pass
+
+
+def otlp_traces_endpoint(base_endpoint: str) -> str:
+    """Append the OTLP/HTTP traces signal path to a validated base endpoint.
+
+    Returns:
+        Full OTLP/HTTP traces endpoint URL.
+    """
+    cleaned = base_endpoint.rstrip("/")
+    return f"{cleaned}/v1/traces"
+
+
+def _otlp_endpoint(env: Mapping[str, str]) -> str | None:
+    raw = env.get("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+    if not raw:
+        return None
+    if raw != raw.strip() or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        msg = "OTEL_EXPORTER_OTLP_ENDPOINT must not contain whitespace or control characters"
+        raise TracingConfigurationError(msg)
+
+    parsed = urlsplit(raw)
+    has_credentials = parsed.username is not None or parsed.password is not None
+    if parsed.scheme not in {"http", "https"} or parsed.hostname in {None, ""} or has_credentials:
+        msg = "OTEL_EXPORTER_OTLP_ENDPOINT must be a valid http(s) URL without credentials"
+        raise TracingConfigurationError(msg)
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        msg = "Invalid port in OTEL_EXPORTER_OTLP_ENDPOINT"
+        raise TracingConfigurationError(msg) from exc
+    if port is not None and not (1 <= port <= 65535):
+        msg = "OTEL_EXPORTER_OTLP_ENDPOINT port must be between 1 and 65535"
+        raise TracingConfigurationError(msg)
+
+    if parsed.query or parsed.fragment or "?" in raw or "#" in raw:
+        msg = "OTEL_EXPORTER_OTLP_ENDPOINT must not contain query or fragment"
+        raise TracingConfigurationError(msg)
+
+    normalized_path = parsed.path.rstrip("/")
+    if "//" in parsed.path or ".." in parsed.path.split("/") or normalized_path.endswith("/v1/traces"):
+        msg = "OTEL_EXPORTER_OTLP_ENDPOINT must be a base OTLP URL without /v1/traces"
+        raise TracingConfigurationError(msg)
+
+    return raw.rstrip("/")
+
+
+def _optional_otlp_endpoint(env: Mapping[str, str], *, tolerate_invalid: bool) -> tuple[str | None, bool]:
+    try:
+        return _otlp_endpoint(env), False
+    except TracingConfigurationError:
+        if not tolerate_invalid:
+            raise
+
+        return None, True
+
+
+def _optional_telegram_settings(
+    env: Mapping[str, str], *, tolerate_invalid: bool
+) -> tuple[TelegramSettings | None, bool]:
+    try:
+        return _telegram_settings(env), False
+    except TelegramConfigurationError:
+        if not tolerate_invalid:
+            raise
+
+        return None, True
+
+
 def _telegram_settings(env: Mapping[str, str]) -> TelegramSettings | None:
     token, user, chat = (env.get(name, "") for name in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_USER_ID", "TELEGRAM_CHAT_ID"))
     if not (token or user or chat):
@@ -124,21 +196,7 @@ def _telegram_settings(env: Mapping[str, str]) -> TelegramSettings | None:
     return TelegramSettings(token, int(user), int(chat))
 
 
-def load_settings(env: Mapping[str, str], *, tolerate_invalid_telegram: bool = False) -> Settings:
-    timezone = _required(env, "ASSISTANT_TIMEZONE")
-    ZoneInfo(timezone)
-
-    raw_shell = env.get("ASSISTANT_SHELL", "bash")
-    if raw_shell not in {"bash", "pwsh"}:
-        msg = "Invalid shell profile"
-        raise ValueError(msg)
-    shell: Literal["bash", "pwsh"] = "bash" if raw_shell == "bash" else "pwsh"
-
-    workspace = Path(_required(env, "ASSISTANT_WORKSPACE_PATH"))
-    if not workspace.is_absolute() or workspace == Path("/") or workspace.is_symlink():
-        msg = "Workspace must be a dedicated absolute path"
-        raise ValueError(msg)
-
+def _gateway_settings(env: Mapping[str, str]) -> GatewaySettings:
     base_url = _required(env, "LITELLM_BASE_URL")
     parsed = urlsplit(base_url)
     has_credentials = parsed.username not in {None, ""} or parsed.password not in {None, ""}
@@ -161,20 +219,39 @@ def load_settings(env: Mapping[str, str], *, tolerate_invalid_telegram: bool = F
         _integer(env, "ASSISTANT_CONTEXT_RESERVE", "512"),
         _integer(env, "ASSISTANT_SUMMARY_OUTPUT", "1024"),
     )
-    telegram_configuration_invalid = False
-    try:
-        telegram = _telegram_settings(env)
-    except TelegramConfigurationError:
-        if not tolerate_invalid_telegram:
-            raise
+    return GatewaySettings(base_url, _required(env, "LITELLM_API_KEY"), context, embed_model, embed_space)
 
-        telegram = None
-        telegram_configuration_invalid = True
+
+def load_settings(
+    env: Mapping[str, str],
+    *,
+    tolerate_invalid_telegram: bool = False,
+    tolerate_invalid_otlp: bool = False,
+) -> Settings:
+    timezone = _required(env, "ASSISTANT_TIMEZONE")
+    ZoneInfo(timezone)
+
+    raw_shell = env.get("ASSISTANT_SHELL", "bash")
+    if raw_shell not in {"bash", "pwsh"}:
+        msg = "Invalid shell profile"
+        raise ValueError(msg)
+    shell: Literal["bash", "pwsh"] = "bash" if raw_shell == "bash" else "pwsh"
+
+    workspace = Path(_required(env, "ASSISTANT_WORKSPACE_PATH"))
+    if not workspace.is_absolute() or workspace == Path("/") or workspace.is_symlink():
+        msg = "Workspace must be a dedicated absolute path"
+        raise ValueError(msg)
+
+    telegram, telegram_configuration_invalid = _optional_telegram_settings(
+        env, tolerate_invalid=tolerate_invalid_telegram
+    )
 
     log_level = env.get("ASSISTANT_LOG_LEVEL", "INFO")
     if log_level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
         msg = "Invalid log level"
         raise ValueError(msg)
+
+    otlp_endpoint, otlp_configuration_invalid = _optional_otlp_endpoint(env, tolerate_invalid=tolerate_invalid_otlp)
 
     return Settings(
         _required(env, "ASSISTANT_OWNER_ID"),
@@ -187,7 +264,7 @@ def load_settings(env: Mapping[str, str], *, tolerate_invalid_telegram: bool = F
         timezone,
         _required(env, "ASSISTANT_DATABASE_URL"),
         Path(env.get("ASSISTANT_STATE_DIR", str(Path.home() / ".local/state/barmaley-ai"))),
-        GatewaySettings(base_url, _required(env, "LITELLM_API_KEY"), context, embed_model, embed_space),
+        _gateway_settings(env),
         DockerSettings(
             workspace,
             shell,
@@ -203,6 +280,7 @@ def load_settings(env: Mapping[str, str], *, tolerate_invalid_telegram: bool = F
         telegram,
         _positive(env, "ASSISTANT_EXECUTION_SECONDS", "300"),
         log_level,
-        env.get("OTEL_EXPORTER_OTLP_ENDPOINT") or None,
+        otlp_endpoint,
         telegram_configuration_invalid,
+        otlp_configuration_invalid,
     )

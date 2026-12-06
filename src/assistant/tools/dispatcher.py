@@ -1,7 +1,11 @@
+import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import TypeIs
+from uuid import UUID
+
+from opentelemetry.trace import Span, Tracer, get_current_span
 
 from assistant.domain.errors import AssistantError, FatalExecutionError, PersistenceError
 from assistant.domain.extensions import ExtensionState
@@ -24,12 +28,71 @@ from assistant.domain.tools import (
 )
 from assistant.tools.catalog import BUILTINS, ToolDefinition, string_arg
 from assistant.tools.ports import EffectJournal, Extensions, ProposalStore, ReminderBackend, WorkspaceBackend
+from assistant.tracing import elapsed_ms, get_tracer, mark_span_error, safe_span, sanitize_code, set_span_attributes
 
 _log = logging.getLogger(__name__)
 
+_TRUSTED_TOOL_ERROR_CODES = frozenset(
+    {
+        "ambiguous_match",
+        "authorization_changed",
+        "cancelled",
+        "cleanup_unconfirmed",
+        "deadline_exceeded",
+        "docker_blocked",
+        "docker_unavailable",
+        "effect_already_recorded",
+        "effect_conflict",
+        "effect_not_found",
+        "effect_outcome_conflict",
+        "effect_record_unconfirmed",
+        "effect_uncertain",
+        "file_too_large",
+        "forbidden_path",
+        "input_limit",
+        "instructions_required",
+        "invalid_argument",
+        "invalid_args",
+        "invalid_backend_result",
+        "invalid_helper_result",
+        "invalid_proposal",
+        "invalid_request",
+        "invalid_utf8",
+        "line_too_large",
+        "mcp_blocked",
+        "mcp_unavailable",
+        "nonzero_exit",
+        "not_found",
+        "output_limit",
+        "proposal_expired",
+        "proposal_not_found",
+        "reminder_not_cancellable",
+        "reminder_not_found",
+        "request_too_large",
+        "resource_limit",
+        "runner_error",
+        "scope_mismatch",
+        "skills_unavailable",
+        "store_unavailable",
+        "task_not_running",
+        "telegram_unavailable",
+        "text_not_found",
+        "timeout",
+        "tool_budget_exceeded",
+        "tool_unavailable",
+        "unavailable",
+        "version_mismatch",
+        "workspace_unavailable",
+    }
+)
 
-def _elapsed_ms(started_at: float) -> float:
-    return round((monotonic() - started_at) * 1000, 3)
+
+def _tracer() -> Tracer:
+    return get_tracer("assistant.tools.dispatcher")
+
+
+def _safe_tool_error_code(raw: object, *, fallback: str = "tool_error") -> str:
+    return sanitize_code(raw, _TRUSTED_TOOL_ERROR_CODES, fallback=fallback)
 
 
 def _is_workspace_operation(name: str) -> TypeIs[WorkspaceOperation]:
@@ -94,83 +157,109 @@ class ToolDispatcher:
         started_at = monotonic()
         definition = self._definitions.get(call.name)
         safe_name = definition.name if definition is not None else "unknown_tool"
-        if definition is None or not self._available(scope, definition, extensions):
-            _log.warning(
-                "tool_call_finished",
-                extra={
-                    "tool_name": safe_name,
-                    "status": "denied",
-                    "error_code": "tool_unavailable",
-                    "duration_ms": _elapsed_ms(started_at),
-                },
-            )
-            return _error(call.id, "denied", "tool_unavailable", "Tool is not available in the current scope")
 
-        try:
-            args = definition.validate(call.arguments)
-        except (TypeError, ValueError) as exc:
-            _log.warning(
-                "tool_call_finished",
-                extra={
-                    "tool_name": safe_name,
-                    "status": "invalid_args",
-                    "error_code": "invalid_args",
-                    "duration_ms": _elapsed_ms(started_at),
-                },
-            )
-            return _error(call.id, "invalid_args", "invalid_args", str(exc))
+        with safe_span(_tracer(), "tool.invoke", attributes={"assistant.tool.name": safe_name}) as span:
+            if definition is None or not self._available(scope, definition, extensions):
+                self._record_tool_failure(span, safe_name, "denied", "tool_unavailable", elapsed_ms(started_at))
+                return _error(call.id, "denied", "tool_unavailable", "Tool is not available in the current scope")
 
-        _log.debug(
-            "tool_call_started",
-            extra={"tool_name": safe_name, "kind": "proposal" if definition.approval else "tool"},
-        )
+            try:
+                args = definition.validate(call.arguments)
+            except (TypeError, ValueError) as exc:
+                self._record_tool_failure(span, safe_name, "invalid_args", "invalid_args", elapsed_ms(started_at))
+                return _error(call.id, "invalid_args", "invalid_args", str(exc))
 
-        try:
-            result, cleanup = await self._invoke_validated(scope, call, args, extensions, deadline)
-        except (FatalExecutionError, PersistenceError) as exc:
-            extra: dict[str, object] = {
-                "tool_name": safe_name,
-                "status": "failed",
-                "error_code": exc.failure.code,
-                "duration_ms": _elapsed_ms(started_at),
-            }
-            if exc.failure.code == "cleanup_unconfirmed":
-                extra["cleanup"] = "unconfirmed"
-            if exc.failure.code == "effect_uncertain":
-                extra["effect_status"] = "uncertain"
-            _log.error("tool_call_failed", extra=extra)
-            raise
-        except AssistantError as exc:
-            _log.warning(
-                "tool_call_finished",
-                extra={
-                    "tool_name": safe_name,
-                    "status": "failed",
-                    "error_code": exc.failure.code,
-                    "duration_ms": _elapsed_ms(started_at),
-                },
+            _log.debug(
+                "tool_call_started",
+                extra={"tool_name": safe_name, "kind": "proposal" if definition.approval else "tool"},
             )
-            return _error(call.id, "failed", exc.failure.code, exc.failure.message)
-        except (TypeError, ValueError) as exc:
-            _log.warning(
-                "tool_call_finished",
-                extra={
-                    "tool_name": safe_name,
-                    "status": "invalid_args",
-                    "error_code": "invalid_args",
-                    "duration_ms": _elapsed_ms(started_at),
-                },
-            )
-            return _error(call.id, "invalid_args", "invalid_args", str(exc))
 
-        self._log_tool_result(safe_name, result, cleanup=cleanup, duration_ms=_elapsed_ms(started_at))
-        return result
+            try:
+                result, cleanup = await self._invoke_validated(scope, call, args, extensions, deadline)
+            except (FatalExecutionError, PersistenceError) as exc:
+                code = _safe_tool_error_code(exc.failure.code)
+                self._record_fatal_tool_failure(span, safe_name, code, elapsed_ms(started_at))
+                raise
+            except AssistantError as exc:
+                code = _safe_tool_error_code(exc.failure.code)
+                self._record_tool_failure(span, safe_name, "failed", code, elapsed_ms(started_at))
+                return _error(call.id, "failed", exc.failure.code, exc.failure.message)
+            except (TypeError, ValueError) as exc:
+                self._record_tool_failure(span, safe_name, "invalid_args", "invalid_args", elapsed_ms(started_at))
+                return _error(call.id, "invalid_args", "invalid_args", str(exc))
+            except asyncio.CancelledError:
+                set_span_attributes(span, {"assistant.tool.status": "cancelled"})
+                mark_span_error(span, error_code="cancelled")
+                raise
+
+            self._record_tool_result(span, safe_name, result, cleanup=cleanup, duration_ms=elapsed_ms(started_at))
+            return result
 
     @staticmethod
-    def _log_tool_result(
-        tool_name: str, result: ToolResult, *, cleanup: CleanupStatus | None, duration_ms: float
+    def _record_fatal_tool_failure(span: Span, tool_name: str, error_code: str, duration_ms: float) -> None:
+        cleanup_status: CleanupStatus | None = "unconfirmed" if error_code == "cleanup_unconfirmed" else None
+        effect_status: str | None = "uncertain" if error_code == "effect_uncertain" else None
+        set_span_attributes(
+            span,
+            {
+                "assistant.tool.status": "failed",
+                "assistant.cleanup.status": cleanup_status,
+                "assistant.effect.status": effect_status,
+            },
+        )
+        mark_span_error(span, error_code=error_code)
+
+        extra: dict[str, object] = {
+            "tool_name": tool_name,
+            "status": "failed",
+            "error_code": error_code,
+            "duration_ms": duration_ms,
+        }
+        if cleanup_status is not None:
+            extra["cleanup"] = cleanup_status
+        if effect_status is not None:
+            extra["effect_status"] = effect_status
+        _log.error("tool_call_failed", extra=extra)
+
+    @staticmethod
+    def _record_tool_failure(
+        span: Span,
+        tool_name: str,
+        status: ToolStatus,
+        error_code: str,
+        duration_ms: float,
+    ) -> None:
+        set_span_attributes(span, {"assistant.tool.status": status, "assistant.error.code": error_code})
+        if status == "failed":
+            mark_span_error(span, error_code=error_code)
+
+        _log.warning(
+            "tool_call_finished",
+            extra={
+                "tool_name": tool_name,
+                "status": status,
+                "error_code": error_code,
+                "duration_ms": duration_ms,
+            },
+        )
+
+    @staticmethod
+    def _record_tool_result(
+        span: Span,
+        tool_name: str,
+        result: ToolResult,
+        *,
+        cleanup: CleanupStatus | None,
+        duration_ms: float,
     ) -> None:
         if result.status == "proposed":
+            set_span_attributes(
+                span,
+                {
+                    "assistant.tool.status": "proposed",
+                    "assistant.proposal.id": str(result.proposal_id) if result.proposal_id is not None else None,
+                },
+            )
             _log.info(
                 "tool_proposal_created",
                 extra={
@@ -185,10 +274,22 @@ class ToolDispatcher:
         extra: dict[str, object] = {"tool_name": tool_name, "status": result.status, "duration_ms": duration_ms}
         if cleanup is not None:
             extra["cleanup"] = cleanup
+
+        error_code: str | None = None
         if result.status != "ok":
-            code = result.content.get("code")
-            if isinstance(code, str):
-                extra["error_code"] = code
+            error_code = _safe_tool_error_code(result.content.get("code"))
+            extra["error_code"] = error_code
+
+        set_span_attributes(
+            span,
+            {
+                "assistant.tool.status": result.status,
+                "assistant.cleanup.status": cleanup,
+                "assistant.error.code": error_code,
+            },
+        )
+        if result.status == "failed":
+            mark_span_error(span, error_code=error_code)
 
         level = logging.INFO if result.status == "ok" else logging.WARNING
         _log.log(level, "tool_call_finished", extra=extra)
@@ -289,20 +390,100 @@ class ToolDispatcher:
             raise FatalExecutionError(msg, "Returned effect outcome differs from observed outcome")
 
     async def _begin_file_replace_intent(self, scope: Scope, proposal: Proposal) -> EffectIntent:
-        if not self._workspace.available:
-            msg = "workspace_unavailable"
-            raise FatalExecutionError(msg, "Docker workspace is unavailable")
+        with safe_span(
+            _tracer(),
+            "effect.record_intent",
+            attributes={"assistant.tool.name": "file_replace", "assistant.proposal.id": str(proposal.id)},
+        ) as span:
+            if not self._workspace.available:
+                mark_span_error(span, error_code="workspace_unavailable")
+                msg = "workspace_unavailable"
+                raise FatalExecutionError(msg, "Docker workspace is unavailable")
 
-        intent = await self._journal.record_intent(scope, tool_name=proposal.tool_name, invocation_key=str(proposal.id))
-        if not intent.created:
-            msg = "effect_already_recorded"
-            raise FatalExecutionError(msg, "Existing intent cannot be executed again")
+            try:
+                intent = await self._journal.record_intent(
+                    scope, tool_name=proposal.tool_name, invocation_key=str(proposal.id)
+                )
+            except AssistantError as exc:
+                mark_span_error(span, error_code=_safe_tool_error_code(exc.failure.code))
+                raise
+            except asyncio.CancelledError:
+                mark_span_error(span, error_code="cancelled")
+                raise
 
-        return intent
+            set_span_attributes(
+                span,
+                {"assistant.effect.created": intent.created, "assistant.effect.status": intent.status},
+            )
+            if not intent.created:
+                mark_span_error(span, error_code="effect_already_recorded")
+                msg = "effect_already_recorded"
+                raise FatalExecutionError(msg, "Existing intent cannot be executed again")
+
+            return intent
+
+    async def _record_effect_outcome(
+        self, proposal_id: UUID, effect_id: UUID, status: KnownEffectStatus, result_data: Object
+    ) -> None:
+        with safe_span(
+            _tracer(),
+            "effect.record_outcome",
+            attributes={
+                "assistant.tool.name": "file_replace",
+                "assistant.proposal.id": str(proposal_id),
+                "assistant.effect.status": status,
+            },
+        ) as span:
+            try:
+                await self._journal.record_outcome(effect_id, status, result_data)
+            except AssistantError as exc:
+                set_span_attributes(span, {"assistant.effect.recorded": False})
+                mark_span_error(span, error_code=_safe_tool_error_code(exc.failure.code))
+                raise
+            except asyncio.CancelledError:
+                set_span_attributes(span, {"assistant.effect.recorded": False})
+                mark_span_error(span, error_code="cancelled")
+                raise
+
+            set_span_attributes(span, {"assistant.effect.recorded": True})
+
+    @staticmethod
+    def _record_effect_failure(
+        span: Span,
+        proposal: Proposal,
+        *,
+        status: str,
+        error_code: str,
+        duration_ms: float,
+    ) -> None:
+        tool_name = (
+            proposal.tool_name
+            if proposal.tool_name in {"file_replace", "create_reminder", "cancel_reminder"}
+            else "unknown_tool"
+        )
+        set_span_attributes(span, {"assistant.tool.status": status})
+        mark_span_error(span, error_code=error_code)
+        _log.error(
+            "effect_execution_failed",
+            extra={
+                "tool_name": tool_name,
+                "proposal_id": proposal.id,
+                "status": status,
+                "error_code": error_code,
+                "duration_ms": duration_ms,
+            },
+        )
 
     async def _execute_file_replace(
-        self, scope: Scope, proposal: Proposal, arguments: Object, *, deadline: Deadline, started_at: float
+        self,
+        scope: Scope,
+        proposal: Proposal,
+        arguments: Object,
+        *,
+        deadline: Deadline,
+        started_at: float,
     ) -> OperationResult:
+        span = get_current_span()
         unrecorded = False
 
         async def run() -> OperationResult:
@@ -317,7 +498,7 @@ class ToolDispatcher:
                     return
 
                 unrecorded = True
-                await self._journal.record_outcome(intent.id, status, result_data)
+                await self._record_effect_outcome(proposal.id, intent.id, status, result_data)
                 unrecorded = False
                 observed = (status, encode_json(result_data))
 
@@ -328,7 +509,9 @@ class ToolDispatcher:
             except OperationCancelledError as exc:
                 if exc.result.effect is not None:
                     self._ensure_observed_match(observed, exc.result.effect.status, exc.result.effect.result)
-                self._log_interrupted_effect(proposal, exc, observed=observed, duration_ms=_elapsed_ms(started_at))
+                self._record_interrupted_effect(
+                    span, proposal, exc, observed=observed, duration_ms=elapsed_ms(started_at)
+                )
                 raise
 
             if result.effect is None:
@@ -345,20 +528,18 @@ class ToolDispatcher:
         try:
             return await run()
         except AssistantError as exc:
-            _log.error(
-                "effect_execution_failed",
-                extra={
-                    "tool_name": "file_replace",
-                    "proposal_id": proposal.id,
-                    "status": "unrecorded" if unrecorded else "failed",
-                    "error_code": exc.failure.code,
-                    "duration_ms": _elapsed_ms(started_at),
-                },
+            self._record_effect_failure(
+                span,
+                proposal,
+                status="unrecorded" if unrecorded else "failed",
+                error_code=_safe_tool_error_code(exc.failure.code),
+                duration_ms=elapsed_ms(started_at),
             )
             raise
 
     @staticmethod
-    def _log_interrupted_effect(
+    def _record_interrupted_effect(
+        span: Span,
         proposal: Proposal,
         exc: OperationCancelledError,
         *,
@@ -368,6 +549,19 @@ class ToolDispatcher:
         effect = exc.result.effect
         is_critical = exc.result.cleanup == "unconfirmed" or (effect is not None and effect.status == "uncertain")
         level = logging.ERROR if is_critical else logging.WARNING
+        observed_status = effect.status if effect is not None and observed is not None else None
+        error_code = "effect_record_unconfirmed" if effect is not None and observed is None else "cancelled"
+
+        set_span_attributes(
+            span,
+            {
+                "assistant.tool.status": "cancelled",
+                "assistant.cleanup.status": exc.result.cleanup,
+                "assistant.effect.status": observed_status,
+            },
+        )
+        mark_span_error(span, error_code=error_code)
+
         extra: dict[str, object] = {
             "tool_name": "file_replace",
             "proposal_id": proposal.id,
@@ -375,8 +569,8 @@ class ToolDispatcher:
             "cleanup": exc.result.cleanup,
             "duration_ms": duration_ms,
         }
-        if effect is not None and observed is not None:
-            extra["effect_status"] = effect.status
+        if observed_status is not None:
+            extra["effect_status"] = observed_status
         elif effect is not None:
             extra["error_code"] = "effect_record_unconfirmed"
 
@@ -386,8 +580,30 @@ class ToolDispatcher:
         started_at = monotonic()
         definition = self._definitions.get(proposal.tool_name)
         safe_name = definition.name if definition is not None else "unknown_tool"
-        _log.info("effect_execution_started", extra={"tool_name": safe_name, "proposal_id": proposal.id})
 
+        with safe_span(
+            _tracer(),
+            "tool.execute_approved",
+            attributes={"assistant.tool.name": safe_name, "assistant.proposal.id": str(proposal.id)},
+        ) as span:
+            _log.info("effect_execution_started", extra={"tool_name": safe_name, "proposal_id": proposal.id})
+            arguments = self._validate_approved_proposal(scope, proposal, definition, span=span, started_at=started_at)
+            result = await self._run_approved_action(
+                scope, proposal, arguments, deadline=deadline, started_at=started_at
+            )
+            return self._finish_approved_result(
+                result, safe_name=safe_name, proposal=proposal, span=span, started_at=started_at
+            )
+
+    def _validate_approved_proposal(
+        self,
+        scope: Scope,
+        proposal: Proposal,
+        definition: ToolDefinition | None,
+        *,
+        span: Span,
+        started_at: float,
+    ) -> Object:
         same_scope = (
             scope.owner_id == proposal.owner_id
             and scope.conversation_id == proposal.conversation_id
@@ -403,71 +619,92 @@ class ToolDispatcher:
                 msg = "authorization_changed"
                 raise FatalExecutionError(msg, "Proposal is not authorized by the current scope")
 
-            arguments = definition.validate(encode_json(proposal.arguments))
+            return definition.validate(encode_json(proposal.arguments))
         except AssistantError as exc:
-            _log.error(
-                "effect_execution_failed",
-                extra={
-                    "tool_name": safe_name,
-                    "proposal_id": proposal.id,
-                    "status": "failed",
-                    "error_code": exc.failure.code,
-                    "duration_ms": _elapsed_ms(started_at),
-                },
+            self._record_effect_failure(
+                span,
+                proposal,
+                status="failed",
+                error_code=_safe_tool_error_code(exc.failure.code),
+                duration_ms=elapsed_ms(started_at),
             )
             raise
         except TypeError, ValueError:
-            _log.error(
-                "effect_execution_failed",
-                extra={
-                    "tool_name": safe_name,
-                    "proposal_id": proposal.id,
-                    "status": "failed",
-                    "error_code": "invalid_args",
-                    "duration_ms": _elapsed_ms(started_at),
-                },
+            self._record_effect_failure(
+                span,
+                proposal,
+                status="failed",
+                error_code="invalid_args",
+                duration_ms=elapsed_ms(started_at),
             )
             raise
 
+    async def _run_approved_action(
+        self,
+        scope: Scope,
+        proposal: Proposal,
+        arguments: Object,
+        *,
+        deadline: Deadline,
+        started_at: float,
+    ) -> OperationResult:
+        span = get_current_span()
         if proposal.tool_name == "file_replace":
-            result = await self._execute_file_replace(
+            return await self._execute_file_replace(
                 scope, proposal, arguments, deadline=deadline, started_at=started_at
             )
-        elif proposal.tool_name in {"create_reminder", "cancel_reminder"}:
+        if proposal.tool_name in {"create_reminder", "cancel_reminder"}:
             try:
                 result = await self._reminders.apply(scope, proposal)
                 if result.effect is None:
                     msg = "invalid_backend_result"
                     raise FatalExecutionError(msg, "Confirmed tool did not report an effect outcome")
             except AssistantError as exc:
-                _log.error(
-                    "effect_execution_failed",
-                    extra={
-                        "tool_name": safe_name,
-                        "proposal_id": proposal.id,
-                        "status": "failed",
-                        "error_code": exc.failure.code,
-                        "duration_ms": _elapsed_ms(started_at),
-                    },
+                self._record_effect_failure(
+                    span,
+                    proposal,
+                    status="failed",
+                    error_code=_safe_tool_error_code(exc.failure.code),
+                    duration_ms=elapsed_ms(started_at),
                 )
                 raise
-        else:
-            _log.error(
-                "effect_execution_failed",
-                extra={
-                    "tool_name": safe_name,
-                    "proposal_id": proposal.id,
-                    "status": "failed",
-                    "error_code": "invalid_proposal",
-                    "duration_ms": _elapsed_ms(started_at),
-                },
-            )
-            msg = "invalid_proposal"
-            raise FatalExecutionError(msg, "Unsupported confirmed tool")
+            return result
 
+        self._record_effect_failure(
+            span,
+            proposal,
+            status="failed",
+            error_code="invalid_proposal",
+            duration_ms=elapsed_ms(started_at),
+        )
+        msg = "invalid_proposal"
+        raise FatalExecutionError(msg, "Unsupported confirmed tool")
+
+    @staticmethod
+    def _finish_approved_result(
+        result: OperationResult,
+        *,
+        safe_name: str,
+        proposal: Proposal,
+        span: Span,
+        started_at: float,
+    ) -> ApprovedResult:
         if result.effect is None:
             msg = "invalid_backend_result"
             raise FatalExecutionError(msg, "Confirmed tool did not report an effect outcome")
+
+        set_span_attributes(
+            span,
+            {
+                "assistant.tool.status": result.status,
+                "assistant.effect.status": result.effect.status,
+                "assistant.cleanup.status": result.cleanup,
+            },
+        )
+        if result.cleanup == "unconfirmed":
+            mark_span_error(span, error_code="cleanup_unconfirmed")
+        elif result.effect.status in {"failed", "uncertain"}:
+            mark_span_error(span, error_code=f"effect_{result.effect.status}")
 
         level = (
             logging.ERROR
@@ -483,7 +720,7 @@ class ToolDispatcher:
                 "status": result.status,
                 "effect_status": result.effect.status,
                 "cleanup": result.cleanup,
-                "duration_ms": _elapsed_ms(started_at),
+                "duration_ms": elapsed_ms(started_at),
             },
         )
         return ApprovedResult(result.content, result.effect, result.cleanup)

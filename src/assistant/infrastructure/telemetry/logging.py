@@ -7,6 +7,8 @@ from math import isfinite
 from typing import TextIO, override
 from uuid import UUID
 
+from opentelemetry import trace
+
 from assistant.log_context import current_log_context
 
 _LOG_LEVELS: dict[str, int] = {
@@ -108,6 +110,11 @@ class JsonFormatter(logging.Formatter):
             "event": _safe_event_name(record),
         }
 
+        span_context = trace.get_current_span().get_span_context()
+        if span_context.is_valid:
+            fields["trace_id"] = f"{span_context.trace_id:032x}"
+            fields["span_id"] = f"{span_context.span_id:016x}"
+
         for key, raw_value in _context_fields().items():
             sanitized = _sanitize_field(key, raw_value)
             if sanitized is not None:
@@ -136,8 +143,14 @@ def configure_logging(level_name: str, *, stream: TextIO | None = None) -> None:
     handler = logging.StreamHandler(sys.stderr if stream is None else stream)
     handler.addFilter(logging.Filter("assistant"))
     handler.setFormatter(JsonFormatter())
+    handler.setLevel(logging.NOTSET)
+
+    root_logger = logging.getLogger()
+    root_logger.handlers.clear()
+    root_logger.setLevel(logging.WARNING)
+    root_logger.addHandler(handler)
 
     assistant_logger = logging.getLogger("assistant")
-    assistant_logger.setLevel(level)
     assistant_logger.handlers.clear()
-    assistant_logger.addHandler(handler)
+    assistant_logger.setLevel(level)
+    assistant_logger.propagate = True

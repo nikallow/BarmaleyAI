@@ -35,6 +35,7 @@ from assistant.infrastructure.postgres.pool import PostgresPool
 from assistant.infrastructure.postgres.store import PostgresStore
 from assistant.infrastructure.telegram.transport import TelegramTransport
 from assistant.infrastructure.telemetry.logging import configure_logging
+from assistant.infrastructure.telemetry.tracing import TracingHandle, configure_tracing
 from assistant.tools.dispatcher import ToolDispatcher
 
 _log = logging.getLogger("assistant.bootstrap")
@@ -92,7 +93,12 @@ def _abort_process(_reason: str) -> NoReturn:
     os._exit(1)
 
 
-async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatchdog) -> None:
+async def _serve(
+    settings: Settings,
+    stop: asyncio.Event,
+    watchdog: _DaemonWatchdog,
+    tracing: TracingHandle,
+) -> None:
     pool = PostgresPool(settings.database_url)
     gateway = LiteLLMGateway(settings.gateway.base_url, settings.gateway.api_key)
     telegram_transport = (
@@ -163,7 +169,7 @@ async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatch
         )
 
         telegram = _telegram_services(settings, store, gateway, telegram_transport)
-        _log.info("daemon_ready", extra={"status": "degraded" if runtime.is_blocked else "ready"})
+        _log.info("daemon_initialized", extra={"status": "degraded" if runtime.is_blocked else "ready"})
         await _run_services(worker, store, telegram, stop=stop, watchdog=watchdog)
     finally:
         with watchdog.limit(_SHUTDOWN_GRACE_SECONDS):
@@ -171,6 +177,7 @@ async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatch
             if telegram_transport is not None:
                 await telegram_transport.close()
             await pool.close()
+            tracing.shutdown(timeout_seconds=2.0)
         _log.info("daemon_stopped")
 
 
@@ -270,7 +277,7 @@ async def _shutdown_services(
         raise critical_error
 
 
-def _run_daemon(settings: Settings) -> None:
+def _run_daemon(settings: Settings, tracing: TracingHandle) -> None:
     with daemon_lock(settings.state_dir):
         stop = asyncio.Event()
         watchdog = _DaemonWatchdog()
@@ -291,7 +298,7 @@ def _run_daemon(settings: Settings) -> None:
         terminate = signal.signal(signal.SIGTERM, request_shutdown)
 
         try:
-            runner.run(_serve(settings, stop, watchdog))
+            runner.run(_serve(settings, stop, watchdog, tracing))
         finally:
             try:
                 with watchdog.limit(_SHUTDOWN_GRACE_SECONDS):
@@ -303,7 +310,7 @@ def _run_daemon(settings: Settings) -> None:
                 signal.signal(signal.SIGALRM, alarm)
 
 
-def _run_chat(settings: Settings) -> None:
+def _run_chat(settings: Settings, tracing: TracingHandle) -> None:
     pool = PostgresPool(settings.database_url)
     gateway = LiteLLMGateway(settings.gateway.base_url, settings.gateway.api_key)
     chat_id = settings.telegram.chat_id if settings.telegram is not None else None
@@ -324,6 +331,7 @@ def _run_chat(settings: Settings) -> None:
         finally:
             runner.run(gateway.close())
             runner.run(pool.close())
+            tracing.shutdown(timeout_seconds=2.0)
 
 
 def main() -> int:
@@ -333,7 +341,11 @@ def main() -> int:
     command: object = args.command
 
     try:
-        settings = load_settings(os.environ, tolerate_invalid_telegram=command == "serve")
+        settings = load_settings(
+            os.environ,
+            tolerate_invalid_telegram=command == "serve",
+            tolerate_invalid_otlp=command == "serve",
+        )
     except (ValueError, KeyError) as exc:
         sys.stderr.write(f"Invalid configuration: {exc}\n")
         return 2
@@ -345,12 +357,20 @@ def main() -> int:
     configure_logging(settings.log_level)
     if settings.telegram_configuration_invalid:
         _log.warning("telegram_disabled", extra={"error_code": "telegram_invalid_configuration"})
+    if settings.otlp_configuration_invalid:
+        _log.warning("tracing_disabled", extra={"error_code": "otlp_invalid_configuration"})
+
+    try:
+        tracing = configure_tracing(settings.otlp_endpoint)
+    except OSError, RuntimeError, ValueError:
+        _log.warning("tracing_disabled", extra={"error_code": "tracing_init_failed"})
+        tracing = TracingHandle()
 
     try:
         if command == "serve":
-            _run_daemon(settings)
+            _run_daemon(settings, tracing)
         else:
-            _run_chat(settings)
+            _run_chat(settings, tracing)
     except AssistantError as exc:
         _log.error("application_failed", extra={"error_code": exc.failure.code})
         return 1
@@ -359,5 +379,7 @@ def main() -> int:
     except (OSError, RuntimeError, ValueError) as exc:
         _log.error("application_failed", extra={"error_code": _safe_exception_code(exc)})
         return 1
+    finally:
+        tracing.shutdown(timeout_seconds=2.0)
 
     return 0

@@ -7,6 +7,9 @@ requires-python = "==3.14.10"
 dependencies = [
     "httpx",
     "mcp>=2,<3",
+    "opentelemetry-api",
+    "opentelemetry-exporter-otlp-proto-http",
+    "opentelemetry-sdk",
     "pgvector",
     "psycopg[binary]",
     "psycopg-pool",
@@ -32,7 +35,8 @@ module-name = "assistant"
 [tool.uv]
 required-version = "==0.13.13"
 python-preference = "only-managed"
-prerelease = "disallow"
+# opentelemetry-sdk depends on opentelemetry-semantic-conventions, which only publishes 0.xxbY releases.
+prerelease = "if-necessary"
 preview-features = ["check-command", "audit-command", "lockfile-format-check"]
 
 [tool.ruff]

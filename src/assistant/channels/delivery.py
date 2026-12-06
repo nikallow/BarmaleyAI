@@ -2,16 +2,38 @@ import asyncio
 import logging
 from time import monotonic
 
+from opentelemetry.trace import Tracer
+
 from assistant.application.ports import DeliveryTransport, Outbox
 from assistant.domain.delivery import SendResult
 from assistant.domain.errors import PersistenceError
 from assistant.domain.time import Deadline
+from assistant.tracing import elapsed_ms, get_tracer, mark_span_error, safe_span, sanitize_code, set_span_attributes
 
 _log = logging.getLogger(__name__)
+_TRUSTED_DELIVERY_ERROR_CODES = frozenset(
+    {
+        "delivery_timeout",
+        "delivery_unknown",
+        "recipient_changed",
+        "store_unavailable",
+        "telegram_invalid_callback_data",
+        "telegram_invalid_message_length",
+        "telegram_network_error",
+        "telegram_rate_limit",
+        "telegram_rejected",
+        "telegram_server_error",
+        "telegram_timeout",
+    }
+)
 
 
-def _elapsed_ms(started_at: float) -> float:
-    return round((monotonic() - started_at) * 1000, 3)
+def _tracer() -> Tracer:
+    return get_tracer("assistant.channels.delivery")
+
+
+def _safe_delivery_error_code(raw: object) -> str:
+    return sanitize_code(raw, _TRUSTED_DELIVERY_ERROR_CODES, fallback="delivery_error")
 
 
 def _log_attempt_result(delivery_id: object, attempt_count: int, result: SendResult, duration_ms: float) -> None:
@@ -27,7 +49,7 @@ def _log_attempt_result(delivery_id: object, attempt_count: int, result: SendRes
         "duration_ms": duration_ms,
     }
     if result.error_code is not None:
-        extra["error_code"] = result.error_code
+        extra["error_code"] = _safe_delivery_error_code(result.error_code)
 
     _log.log(level, "delivery_attempt_finished", extra=extra)
 
@@ -49,37 +71,61 @@ class DeliverySender:
                 continue
 
             started_at = monotonic()
-            _log.info(
-                "delivery_attempt_started",
-                extra={"delivery_id": delivery.id, "attempt_count": delivery.attempt_count},
-            )
+            with safe_span(
+                _tracer(),
+                "delivery.send",
+                attributes={
+                    "assistant.delivery.id": str(delivery.id),
+                    "assistant.delivery.attempt_count": delivery.attempt_count,
+                },
+            ) as span:
+                _log.info(
+                    "delivery_attempt_started",
+                    extra={"delivery_id": delivery.id, "attempt_count": delivery.attempt_count},
+                )
 
-            try:
-                async with asyncio.timeout(15):
-                    result = await self._transport.send(delivery, deadline=Deadline.after(15))
-            except TimeoutError:
-                result = SendResult("uncertain", error_code="delivery_timeout")
+                try:
+                    async with asyncio.timeout(15):
+                        result = await self._transport.send(delivery, deadline=Deadline.after(15))
+                except TimeoutError:
+                    result = SendResult("uncertain", error_code="delivery_timeout")
+                except asyncio.CancelledError:
+                    mark_span_error(span, error_code="cancelled")
+                    raise
 
-            _log_attempt_result(delivery.id, delivery.attempt_count, result, _elapsed_ms(started_at))
+                safe_code = _safe_delivery_error_code(result.error_code) if result.error_code is not None else None
+                set_span_attributes(span, {"assistant.delivery.send_status": result.status})
+                if result.status != "sent":
+                    mark_span_error(span, error_code=safe_code)
 
-            try:
-                await self._outbox.finish_delivery(delivery, result)
-            except PersistenceError as exc:
-                _log.error(
-                    "delivery_finish_failed",
+                _log_attempt_result(delivery.id, delivery.attempt_count, result, elapsed_ms(started_at))
+
+                try:
+                    await self._outbox.finish_delivery(delivery, result)
+                except PersistenceError as exc:
+                    code = _safe_delivery_error_code(exc.failure.code)
+                    set_span_attributes(span, {"assistant.delivery.outbox_recorded": False})
+                    mark_span_error(span, error_code=code)
+                    _log.error(
+                        "delivery_finish_failed",
+                        extra={
+                            "delivery_id": delivery.id,
+                            "attempt_count": delivery.attempt_count,
+                            "error_code": code,
+                        },
+                    )
+                    raise
+                except asyncio.CancelledError:
+                    set_span_attributes(span, {"assistant.delivery.outbox_recorded": False})
+                    mark_span_error(span, error_code="cancelled")
+                    raise
+
+                set_span_attributes(span, {"assistant.delivery.outbox_recorded": True})
+                _log.debug(
+                    "delivery_outcome_recorded",
                     extra={
                         "delivery_id": delivery.id,
                         "attempt_count": delivery.attempt_count,
-                        "error_code": exc.failure.code,
+                        "status": result.status,
                     },
                 )
-                raise
-
-            _log.debug(
-                "delivery_outcome_recorded",
-                extra={
-                    "delivery_id": delivery.id,
-                    "attempt_count": delivery.attempt_count,
-                    "status": result.status,
-                },
-            )

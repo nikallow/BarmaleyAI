@@ -6,21 +6,67 @@ from datetime import UTC, datetime
 from time import monotonic
 from typing import Literal, NoReturn
 
+from opentelemetry.trace import Span, Tracer
+
 from assistant.application.ports import EffectExecutor, TurnExecutor, WorkerQueue, WorkerStore
 from assistant.domain.errors import AssistantError, FatalExecutionError, PersistenceError
-from assistant.domain.identity import Authorization, Channel
+from assistant.domain.identity import Authorization, Channel, Scope
 from assistant.domain.json import encode_json
-from assistant.domain.tasks import ApplicationEvent, Job, TaskOutcome, TerminalStatus, TurnJob
+from assistant.domain.tasks import ApplicationEvent, EffectJob, Job, TaskOutcome, TerminalStatus, TurnJob
 from assistant.domain.time import Deadline
 from assistant.domain.tools import OperationCancelledError
 from assistant.log_context import bind_log_context
+from assistant.tracing import elapsed_ms, get_tracer, mark_span_error, safe_span, sanitize_code, set_span_attributes
 
 _log = logging.getLogger("assistant.worker")
 type _WorkerTask = asyncio.Task[TaskOutcome] | asyncio.Task[str]
 
+_TRUSTED_TASK_ERROR_CODES = frozenset(
+    {
+        "authorization_changed",
+        "cancelled",
+        "cleanup_unconfirmed",
+        "context_too_large",
+        "deadline_exceeded",
+        "docker_blocked",
+        "docker_leftover_containers",
+        "docker_unavailable",
+        "effect_already_recorded",
+        "effect_failed",
+        "effect_outcome_conflict",
+        "effect_record_unconfirmed",
+        "effect_uncertain",
+        "gateway_rate_limit",
+        "gateway_rejected",
+        "gateway_unavailable",
+        "invalid_backend_result",
+        "invalid_model_response",
+        "invalid_proposal",
+        "invalid_tool_result",
+        "leftover_containers",
+        "memory_unavailable",
+        "model_budget_exceeded",
+        "runtime_blocked",
+        "shutdown_budget_exceeded",
+        "store_unavailable",
+        "task_already_finished",
+        "task_failed",
+        "task_not_found",
+        "task_not_running",
+        "token_counter_unavailable",
+        "unexpected_error",
+        "worker_ownership_lost",
+        "workspace_unavailable",
+    }
+)
 
-def _elapsed_ms(started_at: float) -> float:
-    return round((monotonic() - started_at) * 1000, 3)
+
+def _tracer() -> Tracer:
+    return get_tracer("assistant.application.worker")
+
+
+def _safe_task_error_code(raw: object) -> str:
+    return sanitize_code(raw, _TRUSTED_TASK_ERROR_CODES, fallback="task_error")
 
 
 def _blocked_error_code(reason: str) -> str:
@@ -131,6 +177,12 @@ class Worker:
             _log.info("worker_started")
             await queue.recover()
             _log.info("worker_recovery_completed")
+
+            await queue.check_ownership()
+            if (reason := self._check_blocked()) is not None:
+                await self._hold_blocked(queue, reason)
+                return
+            _log.info("worker_ready", extra={"status": "ready"})
 
             while True:
                 await queue.check_ownership()
@@ -388,59 +440,156 @@ class Worker:
         if cancelled and active_error is None:
             raise asyncio.CancelledError
 
+    async def _finish_task(self, scope: Scope, outcome: TaskOutcome) -> TerminalStatus:
+        with safe_span(_tracer(), "task.finish", attributes={"assistant.task.id": scope.task_id}) as span:
+            try:
+                status = await self._store.finish(scope, outcome)
+            except AssistantError as exc:
+                set_span_attributes(span, {"assistant.task.status": "aborted"})
+                mark_span_error(span, error_code=_safe_task_error_code(exc.failure.code))
+                raise
+            except asyncio.CancelledError:
+                set_span_attributes(span, {"assistant.task.status": "cancelled"})
+                mark_span_error(span, error_code="cancelled")
+                raise
+
+            set_span_attributes(span, {"assistant.task.status": status})
+            if status in {"failed", "uncertain"}:
+                fallback = "effect_uncertain" if status == "uncertain" else "task_failed"
+                code = _safe_task_error_code(outcome.error_code) if outcome.error_code not in {None, ""} else fallback
+                mark_span_error(span, error_code=code)
+
+            return status
+
+    @staticmethod
+    def _record_job_finished(span: Span, status: TerminalStatus, outcome: TaskOutcome) -> None:
+        set_span_attributes(span, {"assistant.task.status": status})
+        if status in {"failed", "uncertain"}:
+            fallback = "effect_uncertain" if status == "uncertain" else "task_failed"
+            code = _safe_task_error_code(outcome.error_code) if outcome.error_code not in {None, ""} else fallback
+            mark_span_error(span, error_code=code)
+        elif status == "cancelled" and outcome.error_code is not None:
+            set_span_attributes(span, {"assistant.error.code": _safe_task_error_code(outcome.error_code)})
+
     async def _run_job(self, queue: WorkerQueue, job: Job) -> None:
         kind: Literal["turn", "effect"] = "turn" if isinstance(job, TurnJob) else "effect"
         started_at = monotonic()
+        root_attributes: dict[str, str | int] = {
+            "assistant.task.id": job.scope.task_id,
+            "assistant.conversation.id": str(job.scope.conversation_id),
+            "assistant.task.kind": kind,
+            "assistant.task.source": job.source,
+        }
+        if isinstance(job, EffectJob):
+            root_attributes["assistant.proposal.id"] = str(job.proposal.id)
 
-        with bind_log_context(task_id=job.scope.task_id, conversation_id=job.scope.conversation_id):
+        with (
+            bind_log_context(task_id=job.scope.task_id, conversation_id=job.scope.conversation_id),
+            safe_span(_tracer(), f"assistant.{kind}", attributes=root_attributes) as root_span,
+        ):
             _log.info("task_started", extra={"source": job.source, "kind": kind})
 
             remaining = (job.execution_deadline_at - datetime.now(UTC)).total_seconds()
             if remaining <= 0:
-                try:
-                    status = await self._store.finish(job.scope, TaskOutcome("failed", error_code="deadline_exceeded"))
-                except (PersistenceError, FatalExecutionError) as exc:
-                    _log.error(
-                        "task_aborted",
-                        extra={
-                            "source": job.source,
-                            "kind": kind,
-                            "error_code": exc.failure.code,
-                            "duration_ms": _elapsed_ms(started_at),
-                        },
-                    )
-                    raise
-                _log_task_finished(job.source, kind, status, _elapsed_ms(started_at))
+                await self._finish_expired_job(job, kind=kind, started_at=started_at, root_span=root_span)
                 return
 
             deadline = Deadline.after(min(self._execution_seconds, remaining))
-            interrupted_events: list[ApplicationEvent] = []
-            execution = asyncio.create_task(self._execute(job, deadline, interrupted_events))
-            watcher = asyncio.create_task(self._watch(queue, job, deadline))
-            shutdown_deadline: Deadline | None = None
-            active_error: BaseException | None = None
+            await self._run_active_job(
+                queue, job, kind=kind, deadline=deadline, started_at=started_at, root_span=root_span
+            )
 
-            try:
-                outcome, shutdown_deadline = await self._await_job_outcome(execution, watcher, interrupted_events)
-                self._check_blocked()
-                await queue.check_ownership()
-                status = await self._store.finish(job.scope, outcome)
-                _log_task_finished(job.source, kind, status, _elapsed_ms(started_at))
-            except BaseException as exc:
-                active_error = exc
-                if isinstance(exc, (PersistenceError, FatalExecutionError)):
-                    _log.error(
-                        "task_aborted",
-                        extra={
-                            "source": job.source,
-                            "kind": kind,
-                            "error_code": exc.failure.code,
-                            "duration_ms": _elapsed_ms(started_at),
-                        },
-                    )
-                raise
-            finally:
-                self._check_blocked()
-                await self._cleanup_job_tasks(
-                    execution, watcher, shutdown_deadline=shutdown_deadline, active_error=active_error
-                )
+    async def _finish_expired_job(
+        self,
+        job: Job,
+        *,
+        kind: Literal["turn", "effect"],
+        started_at: float,
+        root_span: Span,
+    ) -> None:
+        expired_outcome = TaskOutcome("failed", error_code="deadline_exceeded")
+        try:
+            status = await self._finish_task(job.scope, expired_outcome)
+        except (PersistenceError, FatalExecutionError) as exc:
+            code = _safe_task_error_code(exc.failure.code)
+            set_span_attributes(root_span, {"assistant.task.status": "aborted"})
+            mark_span_error(root_span, error_code=code)
+            _log.error(
+                "task_aborted",
+                extra={"source": job.source, "kind": kind, "error_code": code, "duration_ms": elapsed_ms(started_at)},
+            )
+            raise
+        except AssistantError as exc:
+            set_span_attributes(root_span, {"assistant.task.status": "aborted"})
+            mark_span_error(root_span, error_code=_safe_task_error_code(exc.failure.code))
+            raise
+        except asyncio.CancelledError:
+            set_span_attributes(root_span, {"assistant.task.status": "cancelled"})
+            mark_span_error(root_span, error_code="cancelled")
+            raise
+
+        self._record_job_finished(root_span, status, expired_outcome)
+        _log_task_finished(job.source, kind, status, elapsed_ms(started_at))
+
+    async def _run_active_job(
+        self,
+        queue: WorkerQueue,
+        job: Job,
+        *,
+        kind: Literal["turn", "effect"],
+        deadline: Deadline,
+        started_at: float,
+        root_span: Span,
+    ) -> None:
+        interrupted_events: list[ApplicationEvent] = []
+        execution = asyncio.create_task(self._execute(job, deadline, interrupted_events))
+        watcher = asyncio.create_task(self._watch(queue, job, deadline))
+        shutdown_deadline: Deadline | None = None
+        active_error: BaseException | None = None
+
+        try:
+            outcome, shutdown_deadline = await self._await_job_outcome(execution, watcher, interrupted_events)
+            status = await self._confirm_and_finish_job(queue, job.scope, outcome)
+            self._record_job_finished(root_span, status, outcome)
+            _log_task_finished(job.source, kind, status, elapsed_ms(started_at))
+        except BaseException as exc:
+            active_error = exc
+            self._record_job_exception(root_span, job, kind=kind, started_at=started_at, exc=exc)
+            raise
+        finally:
+            self._check_blocked()
+            await self._cleanup_job_tasks(
+                execution, watcher, shutdown_deadline=shutdown_deadline, active_error=active_error
+            )
+
+    async def _confirm_and_finish_job(self, queue: WorkerQueue, scope: Scope, outcome: TaskOutcome) -> TerminalStatus:
+        self._check_blocked()
+        await queue.check_ownership()
+        return await self._finish_task(scope, outcome)
+
+    @staticmethod
+    def _record_job_exception(
+        root_span: Span,
+        job: Job,
+        *,
+        kind: Literal["turn", "effect"],
+        started_at: float,
+        exc: BaseException,
+    ) -> None:
+        if isinstance(exc, asyncio.CancelledError):
+            set_span_attributes(root_span, {"assistant.task.status": "cancelled"})
+            mark_span_error(root_span, error_code="cancelled")
+        elif isinstance(exc, (PersistenceError, FatalExecutionError)):
+            code = _safe_task_error_code(exc.failure.code)
+            set_span_attributes(root_span, {"assistant.task.status": "aborted"})
+            mark_span_error(root_span, error_code=code)
+            _log.error(
+                "task_aborted",
+                extra={"source": job.source, "kind": kind, "error_code": code, "duration_ms": elapsed_ms(started_at)},
+            )
+        elif isinstance(exc, AssistantError):
+            set_span_attributes(root_span, {"assistant.task.status": "aborted"})
+            mark_span_error(root_span, error_code=_safe_task_error_code(exc.failure.code))
+        else:
+            set_span_attributes(root_span, {"assistant.task.status": "aborted"})
+            mark_span_error(root_span, error_code="unexpected_error")

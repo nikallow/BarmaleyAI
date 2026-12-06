@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass
 from typing import Literal
 from uuid import UUID
@@ -66,3 +67,11 @@ class ApprovedResult:
     content: Object
     effect: EffectObservation
     cleanup: CleanupStatus
+
+
+class OperationCancelledError(asyncio.CancelledError):
+    """Cancellation carrying the observed operation and cleanup result established before exit."""
+
+    def __init__(self, result: OperationResult) -> None:
+        super().__init__()
+        self.result = result

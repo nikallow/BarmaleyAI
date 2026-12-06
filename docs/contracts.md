@@ -21,6 +21,7 @@ Scope неизменяем в течение исполнения. Дедлай�
 | Операция | Вход | Выход |
 | --- | --- | --- |
 | Submit | Owner, Conversation ID, channel, request key, text | Task reference |
+| Replay зарегистрированной операции Telegram | RequestKey, исходный текст Turn, заголовок диалога или seq и visibility памяти | Сохранённый идентификатор, диалог или запись памяти. Для незарегистрированного запроса возвращается отсутствие результата |
 | Confirm | Owner, Proposal ID, channel, request key | Effect task reference |
 | Execute Turn | Scope, text, deadline | Transcript и ссылки на предложения либо ошибка |
 | Execute Effect | Scope, сохранённое действие, deadline | Результат с известным исходом эффекта |
@@ -32,6 +33,7 @@ Scope неизменяем в течение исполнения. Дедлай�
 | Execute Operation | Проверенная операция, доверенный профиль, deadline | Operation outcome, effect outcome, cleanup outcome |
 | Discover Extensions | Workspace или MCP profile | Инструкции либо определения инструментов |
 | Finish Task | Task reference, outcome | Терминальный статус и сохранённый результат |
+| Обработка update Telegram | Авторизованное событие, bot ID, RequestKey | Подготовленный непосредственный ответ после завершения операции или регистрации задачи |
 | Send Delivery | Delivery reference, доверенный получатель, payload | Известный или неопределённый исход |
 
 ## Инструменты

@@ -26,6 +26,11 @@ class ApplicationService:
             msg = "Conversation title must contain 1-200 characters"
             raise ValueError(msg)
 
+        if request.channel == "telegram":
+            recorded = await self._store.replay_conversation(request, title=title)
+            if recorded is not None:
+                return recorded
+
         return await self._store.create_conversation(
             request, title=title, workspace_id=self._authorization.workspace_id
         )
@@ -45,6 +50,11 @@ class ApplicationService:
         return await self._store.submit(
             request, conversation_id, text=text, authorization=self._authorization, queue_seconds=600
         )
+
+    async def replay_submit(self, request: RequestKey, text: str) -> int | None:
+        self._authorize(request.owner_id)
+
+        return await self._store.replay_submit(request, text=text)
 
     async def status(self, owner_id: str, task_id: int) -> TaskView:
         self._authorize(owner_id)

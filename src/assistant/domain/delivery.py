@@ -7,6 +7,15 @@ from assistant.domain.json import Object
 
 type DeliveryState = Literal["pending", "sending", "sent", "failed", "uncertain"]
 
+TELEGRAM_TEXT_LIMIT = 4096
+
+
+def clip_message(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> str:
+    if len(text) <= limit:
+        return text
+
+    return text[: limit - 1] + "…"
+
 
 @dataclass(frozen=True, slots=True)
 class Delivery:

@@ -1,15 +1,17 @@
 import asyncio
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
 
 from assistant.bootstrap import main
-from assistant.channels.cli import _deliver, _write
+from assistant.channels.cli import _deliver, _print_task, _write
 from assistant.config import load_settings
 from assistant.domain.errors import UnavailableError
 from assistant.domain.identity import RequestKey
+from assistant.domain.tasks import TaskStatus, TaskView
 
 
 def test_cli_help_exits_zero(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -87,3 +89,30 @@ def test_deliver_retries_once_with_same_request_key() -> None:
 
     assert len(seen_keys) == 2
     assert seen_keys[0] == seen_keys[1]
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled", "uncertain"])
+def test_print_task_shows_known_effects_for_unsuccessful_tasks(
+    status: TaskStatus, capsys: pytest.CaptureFixture[str]
+) -> None:
+    view = TaskView(
+        id=7,
+        owner_id="owner-1",
+        conversation_id=uuid4(),
+        source="cli",
+        kind="effect",
+        status=status,
+        queue_expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        execution_deadline_at=datetime.now(UTC) + timedelta(minutes=5),
+        cancel_requested=status == "cancelled",
+        final_text=None,
+        error_code="cleanup_unconfirmed" if status == "failed" else status,
+        known_effects=("file_replace (notes.txt): succeeded",),
+    )
+
+    _print_task(view)
+
+    output = capsys.readouterr().out
+
+    assert f"Task 7: {status}" in output
+    assert "Known effects: file_replace (notes.txt): succeeded" in output

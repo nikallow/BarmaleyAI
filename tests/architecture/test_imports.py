@@ -12,6 +12,7 @@ ALLOWED = {
     "infrastructure": {"infrastructure", "domain", "application", "agent", "tools", "extensions"},
 }
 EXTERNAL = {"httpx", "psycopg", "psycopg_pool", "pgvector", "mcp", "subprocess"}
+TELEGRAM_CONTRACT = {"assistant.channels.telegram.models", "assistant.channels.telegram.ports"}
 
 
 def test_import_boundaries() -> None:
@@ -34,7 +35,12 @@ def test_import_boundaries() -> None:
                 continue
 
             for name in names:
-                if name.startswith("assistant.") and name.split(".")[1] not in ALLOWED[package]:
+                allowed_telegram_contract = parts[:2] == ("infrastructure", "telegram") and name in TELEGRAM_CONTRACT
+                if (
+                    name.startswith("assistant.")
+                    and name.split(".")[1] not in ALLOWED[package]
+                    and not allowed_telegram_contract
+                ):
                     violations.append(f"{path}:{node.lineno}: {name}")
                 if name.split(".")[0] in EXTERNAL and package != "infrastructure":
                     violations.append(f"{path}:{node.lineno}: direct infrastructure dependency {name}")

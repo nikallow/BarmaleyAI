@@ -9,13 +9,14 @@ from pathlib import Path
 from typing import Literal, assert_never, override
 from uuid import uuid4
 
-from assistant.domain.errors import UnavailableError
+from assistant.domain.errors import PersistenceError, UnavailableError
 from assistant.domain.identity import Scope
 from assistant.domain.json import Object, encode_json, object_value, parse_json
 from assistant.domain.time import Deadline
 from assistant.domain.tools import (
     CleanupStatus,
     EffectObservation,
+    OperationCancelledError,
     OperationResult,
     OperationStatus,
     WorkspaceOperation,
@@ -501,9 +502,25 @@ class _WorkspaceContainer:
 
         while not task.done():
             try:
-                await asyncio.shield(task)
+                await asyncio.wait((task,))
             except asyncio.CancelledError:
                 cancelled = True
+
+        if task.cancelled():
+            reason = "Cleanup task was cancelled before confirmation."
+            self._runtime.mark_blocked(f"Cleanup unconfirmed for container {self._name}: {reason}")
+            _log.error("container_cleanup_failed", extra={"reason": f"{self._name}: {reason}"})
+            return "unconfirmed", cancelled
+
+        exc = task.exception()
+        if exc is not None:
+            if not isinstance(exc, Exception):
+                self._runtime.mark_blocked(f"Cleanup interrupted for container {self._name}: {type(exc).__name__}")
+                raise exc
+            reason = f"{type(exc).__name__}: {exc}"
+            self._runtime.mark_blocked(f"Cleanup unconfirmed for container {self._name}: {reason}")
+            _log.error("container_cleanup_failed", extra={"reason": f"{self._name}: {reason}"})
+            return "unconfirmed", cancelled
 
         result = task.result()
         if result.confirmed:
@@ -540,17 +557,25 @@ class _WorkspaceContainer:
             buf.extend(chunk)
 
 
-async def _observe_effect(observe: EffectObserver, effect: EffectObservation) -> None:
+async def _observe_effect(observe: EffectObserver, effect: EffectObservation) -> bool:
     async def record() -> None:
         await observe(effect.status, effect.result)
 
     task = asyncio.create_task(record())
-    while not task.done():
-        with suppress(asyncio.CancelledError):
-            await asyncio.shield(task)
+    cancelled = False
 
-    with suppress(Exception):
-        task.result()
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+
+    if task.cancelled():
+        msg = "store_unavailable"
+        raise PersistenceError(msg, "Effect observation task was cancelled before confirmation")
+
+    task.result()
+    return cancelled
 
 
 class DockerWorkspaceBackend:
@@ -687,23 +712,85 @@ class DockerWorkspaceBackend:
         )
         profile = self._profile(request.operation, workspace_path, image_id)
 
+        return await self._run_container(
+            container,
+            profile,
+            stdin_or_err,
+            request=request,
+            workspace_path=workspace_path,
+            temp_name=temp_name,
+            observe=observe,
+        )
+
+    @staticmethod
+    async def _run_container(
+        container: _WorkspaceContainer,
+        profile: ContainerProfile,
+        stdin_bytes: bytes,
+        *,
+        request: WorkspaceRequest,
+        workspace_path: Path,
+        temp_name: str | None,
+        observe: EffectObserver | None,
+    ) -> OperationResult:
+        result_box: list[OperationResult] = []
+        cancelled_box: list[bool] = [False]
+
         try:
-            await container.run(profile, stdin_or_err)
+            await DockerWorkspaceBackend._run_and_cleanup(
+                container,
+                profile,
+                stdin_bytes,
+                request=request,
+                workspace_path=workspace_path,
+                temp_name=temp_name,
+                observe=observe,
+                result_box=result_box,
+                cancelled_box=cancelled_box,
+            )
+        except asyncio.CancelledError:
+            if result_box:
+                raise OperationCancelledError(result_box[0]) from None
+            raise
+
+        result = result_box[0]
+        if cancelled_box[0]:
+            raise OperationCancelledError(result)
+
+        return result
+
+    @staticmethod
+    async def _run_and_cleanup(
+        container: _WorkspaceContainer,
+        profile: ContainerProfile,
+        stdin_bytes: bytes,
+        *,
+        request: WorkspaceRequest,
+        workspace_path: Path,
+        temp_name: str | None,
+        observe: EffectObserver | None,
+        result_box: list[OperationResult],
+        cancelled_box: list[bool],
+    ) -> None:
+        observe_cancelled = False
+        cleanup: CleanupStatus = "not_started"
+        cleanup_cancelled = False
+
+        try:
+            await container.run(profile, stdin_bytes)
         finally:
             try:
                 status, content, effect, truncated = container.interpret(request.operation)
                 # Record the observed effect before cleanup so an unconfirmed cleanup cannot erase it.
                 if observe is not None and effect is not None:
-                    await _observe_effect(observe, effect)
+                    observe_cancelled = await _observe_effect(observe, effect)
             finally:
-                cleanup, cancelled = await container.cleanup()
+                cleanup, cleanup_cancelled = await container.cleanup()
                 if cleanup == "confirmed" and temp_name is not None and container.exit_code != 0:
                     _unlink_workspace_temp(workspace_path, request.arguments.get("path"), temp_name)
 
-                if cancelled:
-                    raise asyncio.CancelledError
-
-        return OperationResult(status, content, effect=effect, cleanup=cleanup, truncated=truncated)
+            cancelled_box[0] = observe_cancelled or cleanup_cancelled
+            result_box.append(OperationResult(status, content, effect=effect, cleanup=cleanup, truncated=truncated))
 
     @staticmethod
     def _prepare_stdin(request: WorkspaceRequest, *, temp_name: str | None) -> bytes | OperationResult:

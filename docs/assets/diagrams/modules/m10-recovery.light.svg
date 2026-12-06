@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="524" viewBox="0 0 720 524" role="img" aria-labelledby="title desc">
+  <title id="title">Восстановление daemon</title>
+  <desc id="desc">Проверка среды предшествует исполнению. При остаточных контейнерах Agent Worker блокируется, но безопасные прикладные операции и доставка могут продолжаться.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#64748b"/></marker></defs>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <path d="M 360 76 L 360 104" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 360 162 L 360 190" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 360 248 L 360 276" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 360 334 L 360 362" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 360 420 L 360 448" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <rect x="145" y="18" width="430" height="58" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="360" y="45" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">PostgreSQL</text>
+    <text x="360" y="64" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Проверить соединения и схему</text>
+    <rect x="145" y="104" width="430" height="58" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="360" y="131" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Владение</text>
+    <text x="360" y="150" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Локальный lock и advisory lock</text>
+    <rect x="145" y="190" width="430" height="58" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="360" y="217" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Docker</text>
+    <text x="360" y="236" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Проверить остаточные контейнеры</text>
+    <rect x="145" y="276" width="430" height="58" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="360" y="303" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Tasks / Effects</text>
+    <text x="360" y="322" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Прерванные задачи без переисполнения</text>
+    <rect x="145" y="362" width="430" height="58" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="360" y="389" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Deliveries</text>
+    <text x="360" y="408" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Прерванные sending → uncertain</text>
+    <rect x="145" y="448" width="430" height="58" rx="8" fill="#eaf5ed" stroke="#16803d" stroke-width="1.4"/>
+    <text x="360" y="475" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Запуск циклов</text>
+    <text x="360" y="494" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Worker при готовой среде, Scheduler, sender</text>
+  </g>
+</svg>

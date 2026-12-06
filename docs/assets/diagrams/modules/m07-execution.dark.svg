@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="300" viewBox="0 0 900 300" role="img" aria-labelledby="title desc">
+  <title id="title">Execution Environment</title>
+  <desc id="desc">Общий lifecycle использует разные профили и I/O. Протокол MCP не реализуется в M07.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#8b949e"/></marker></defs>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <path d="M 225 70 L 225 104" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 675 70 L 675 104" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 430 131 L 292.5 131 L 292.5 225 L 155 225" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 470 131 L 607.5 131 L 607.5 225 L 745 225" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <rect x="20" y="16" width="410" height="54" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="225" y="48.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">M06 · Tool System</text>
+    <rect x="470" y="16" width="410" height="54" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="675" y="48.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">M08 · MCP Adapter</text>
+    <rect x="20" y="104" width="410" height="54" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="225" y="129" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">Workspace operations</text>
+    <text x="225" y="148" font-size="12.5" font-weight="400" text-anchor="middle" fill="#9ba7b5">File helper / shell</text>
+    <rect x="470" y="104" width="410" height="54" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="675" y="129" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">MCP launch</text>
+    <text x="675" y="148" font-size="12.5" font-weight="400" text-anchor="middle" fill="#9ba7b5">Двусторонний stdio</text>
+    <rect x="155" y="195" width="590" height="60" rx="8" fill="#153638" stroke="#2dd4bf" stroke-width="1.4"/>
+    <text x="450" y="223" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">Общий Docker lifecycle</text>
+    <text x="450" y="242" font-size="12.5" font-weight="400" text-anchor="middle" fill="#9ba7b5">Create · Start · Inspect · Cleanup</text>
+  </g>
+</svg>

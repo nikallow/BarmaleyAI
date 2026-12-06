@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="635" viewBox="0 0 900 635" role="img" aria-labelledby="title desc">
+  <title id="title">Docker lifecycle</title>
+  <desc id="desc">Cleanup обязателен и при ошибке создания/исполнения. Если безопасное состояние не подтверждено, дальнейшее агентное исполнение блокируется.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#64748b"/></marker></defs>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <path d="M 450 64 L 450 90" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 450 140 L 450 166" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 450 216 L 450 242" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 450 292 L 450 318" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 450 368 L 450 394" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 600 267 L 833 267 L 833 419 L 600 419" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)" stroke-dasharray="5 4"/>
+    <path d="M 450 444 L 450 467" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 327 504 L 195 504 L 195 563" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 573 504 L 705 504 L 705 563" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <rect x="300" y="14" width="300" height="50" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="450" y="44.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Проверка готовности</text>
+    <rect x="300" y="90" width="300" height="50" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="450" y="120.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">docker create</text>
+    <rect x="300" y="166" width="300" height="50" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="450" y="196.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">docker start --attach</text>
+    <rect x="300" y="242" width="300" height="50" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="450" y="265" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Исполнение и I/O</text>
+    <text x="450" y="284" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Дедлайн / лимиты</text>
+    <rect x="300" y="318" width="300" height="50" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="450" y="348.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Проверка результата</text>
+    <rect x="300" y="394" width="300" height="50" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="450" y="424.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">docker rm --force</text>
+    <path d="M450 467 L573 504 L450 541 L327 504Z" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.5"/>
+    <text x="450" y="500" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Cleanup</text>
+    <text x="450" y="519" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">подтверждён?</text>
+    <rect x="20" y="563" width="350" height="50" rx="8" fill="#eaf5ed" stroke="#16803d" stroke-width="1.4"/>
+    <text x="195" y="593.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Вернуть результат</text>
+    <rect x="530" y="563" width="350" height="50" rx="8" fill="#fceff0" stroke="#c72b35" stroke-width="1.4"/>
+    <text x="705" y="593.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Блокировать Worker</text>
+    <rect x="657.719" y="308" width="154.562" height="16" rx="3" fill="#ffffff"/>
+    <text x="735" y="320" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">Отмена / timeout / limit</text>
+    <rect x="250.633" y="476" width="26.7344" height="16" rx="3" fill="#ffffff"/>
+    <text x="264" y="488" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">Да</text>
+    <rect x="626.297" y="476" width="33.4062" height="16" rx="3" fill="#ffffff"/>
+    <text x="643" y="488" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">Нет</text>
+  </g>
+</svg>

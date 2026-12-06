@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="112" viewBox="0 0 1080 112" role="img" aria-labelledby="title desc">
+  <title id="title">Преобразование времени</title>
+  <desc id="desc">Пример с Europe/Moscow. Хранится абсолютный момент и исходный timezone.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#8b949e"/></marker></defs>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <path d="M 254.5 55.5 L 288.5 55.5" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 523 55.5 L 557 55.5" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 791.5 55.5 L 825.5 55.5" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <rect x="20" y="18" width="234.5" height="75" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="137.25" y="53.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">Запрос</text>
+    <text x="137.25" y="72.5" font-size="12.5" font-weight="400" text-anchor="middle" fill="#9ba7b5">Завтра в 12:00</text>
+    <rect x="288.5" y="18" width="234.5" height="75" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="405.75" y="53.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">LLM</text>
+    <text x="405.75" y="72.5" font-size="12.5" font-weight="400" text-anchor="middle" fill="#9ba7b5">2026-12-07 12:00 +03:00</text>
+    <rect x="557" y="18" width="234.5" height="75" rx="8" fill="#153638" stroke="#2dd4bf" stroke-width="1.4"/>
+    <text x="674.25" y="53.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">Handler</text>
+    <text x="674.25" y="72.5" font-size="12.5" font-weight="400" text-anchor="middle" fill="#9ba7b5">Проверка IANA zone</text>
+    <rect x="825.5" y="18" width="234.5" height="75" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="942.75" y="53.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">PostgreSQL</text>
+    <text x="942.75" y="72.5" font-size="12.5" font-weight="400" text-anchor="middle" fill="#9ba7b5">2026-12-07 09:00Z</text>
+  </g>
+</svg>

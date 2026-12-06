@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="640" viewBox="0 0 1100 640" role="img" aria-labelledby="title desc">
+  <title id="title">Логическая ER-диаграмма</title>
+  <desc id="desc">Связи показывают логическую кардинальность. Incoming requests и Telegram checkpoint не обязаны иметь FK на Task. Delivery относится ровно к одному источнику. Полная модель и поля приведены в тексте.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#64748b"/></marker></defs>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <path d="M 410 50 L 157.5 50 L 157.5 137" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round"/>
+    <path d="M 550 82 L 550 137" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round"/>
+    <path d="M 690 169 L 815 169" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round"/>
+    <path d="M 285 169 L 410 169" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round"/>
+    <path d="M 690 50 L 740 50 L 740 304 L 690 304" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round"/>
+    <path d="M 550 272 L 550 201" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round"/>
+    <path d="M 550 336 L 550 360 L 157.5 360 L 157.5 410" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round"/>
+    <path d="M 285 442 L 340 442 L 340 316 L 410 304" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round"/>
+    <path d="M 550 336 L 550 410" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round"/>
+    <path d="M 550 336 L 550 382 L 942.5 382 L 942.5 410" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round"/>
+    <path d="M 690 304 L 763 304 L 763 582 L 690 582" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round"/>
+    <path d="M 942.5 474 L 942.5 582 L 690 582" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round"/>
+    <rect x="410" y="18" width="280" height="64" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="550" y="48" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">conversations</text>
+    <text x="550" y="67" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">PK id</text>
+    <rect x="30" y="137" width="255" height="64" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="157.5" y="167" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">summaries</text>
+    <text x="157.5" y="186" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">PK / FK conversation_id</text>
+    <rect x="410" y="137" width="280" height="64" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="550" y="167" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">history_items</text>
+    <text x="550" y="186" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">PK conversation_id, seq</text>
+    <rect x="815" y="137" width="255" height="64" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="942.5" y="167" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">memories</text>
+    <text x="942.5" y="186" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">FK source message</text>
+    <rect x="30" y="272" width="255" height="64" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="157.5" y="302" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">incoming_requests</text>
+    <text x="157.5" y="321" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Owner / channel / key</text>
+    <rect x="410" y="272" width="280" height="64" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="550" y="302" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">tasks</text>
+    <text x="550" y="321" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">PK id · FK conversation</text>
+    <rect x="815" y="272" width="255" height="64" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="942.5" y="302" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">telegram_checkpoint</text>
+    <text x="942.5" y="321" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Polling state</text>
+    <rect x="30" y="410" width="255" height="64" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="157.5" y="440" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">proposals</text>
+    <text x="157.5" y="459" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">FK origin_task_id</text>
+    <rect x="410" y="410" width="280" height="64" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="550" y="440" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">effects</text>
+    <text x="550" y="459" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">FK task_id</text>
+    <rect x="815" y="410" width="255" height="64" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="942.5" y="440" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">reminders</text>
+    <text x="942.5" y="459" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">FK origin_task_id</text>
+    <rect x="410" y="550" width="280" height="64" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="550" y="580" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">deliveries</text>
+    <text x="550" y="599" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">FK task OR reminder</text>
+    <rect x="281.891" y="25" width="52.2188" height="16" rx="3" fill="#ffffff"/>
+    <text x="308" y="37" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">1 : 0..1</text>
+    <rect x="575.219" y="96" width="53.5625" height="16" rx="3" fill="#ffffff"/>
+    <text x="602" y="108" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">1 : 0..N</text>
+    <rect x="724.219" y="143" width="53.5625" height="16" rx="3" fill="#ffffff"/>
+    <text x="751" y="155" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">1 : 0..N</text>
+    <rect x="303.781" y="143" width="84.4375" height="16" rx="3" fill="#ffffff"/>
+    <text x="346" y="155" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">through_seq</text>
+    <rect x="764.219" y="73" width="53.5625" height="16" rx="3" fill="#ffffff"/>
+    <text x="791" y="85" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">1 : 0..N</text>
+    <rect x="575.219" y="226" width="53.5625" height="16" rx="3" fill="#ffffff"/>
+    <text x="602" y="238" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">1 : 0..N</text>
+    <rect x="278.586" y="336" width="82.8281" height="16" rx="3" fill="#ffffff"/>
+    <text x="320" y="348" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">Turn 1 : 0..N</text>
+    <rect x="306.375" y="386" width="71.25" height="16" rx="3" fill="#ffffff"/>
+    <text x="342" y="398" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">Effect 0..1</text>
+    <rect x="575.219" y="361" width="53.5625" height="16" rx="3" fill="#ffffff"/>
+    <text x="602" y="373" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">1 : 0..N</text>
+    <rect x="793.891" y="357" width="52.2188" height="16" rx="3" fill="#ffffff"/>
+    <text x="820" y="369" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">1 : 0..1</text>
+    <rect x="788.891" y="511" width="52.2188" height="16" rx="3" fill="#ffffff"/>
+    <text x="815" y="523" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">1 : 0..1</text>
+    <rect x="837.891" y="554" width="52.2188" height="16" rx="3" fill="#ffffff"/>
+    <text x="864" y="566" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">1 : 0..1</text>
+  </g>
+</svg>

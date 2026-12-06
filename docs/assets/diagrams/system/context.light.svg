@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="450" viewBox="0 0 960 450" role="img" aria-labelledby="title desc">
+  <title id="title">Контекст системы</title>
+  <desc id="desc">Владелец использует CLI и Telegram. Приложение хранит данные в PostgreSQL, обращается к моделям через LiteLLM, запускает контейнеры через Docker и экспортирует traces в Jaeger.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#64748b"/></marker></defs>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <path d="M 480 68 L 480 94 L 148.5 94 L 148.5 120" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 480 68 L 480 94 L 811.5 94 L 811.5 120" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 261 150 L 295.5 150 L 295.5 152.5 L 330 152.5" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 699 150 L 664.5 150 L 664.5 152.5 L 630 152.5" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 480 185 L 480 244 L 127 244 L 127 303" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 480 185 L 480 244 L 362 244 L 362 303" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 480 185 L 480 244 L 597 244 L 597 303" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 480 185 L 480 244 L 832 244 L 832 303" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 362 367 L 362 394" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <rect x="370" y="16" width="220" height="52" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="480" y="47.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Владелец</text>
+    <rect x="36" y="120" width="225" height="60" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="148.5" y="148" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">CLI</text>
+    <text x="148.5" y="167" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Локальный интерфейс</text>
+    <rect x="699" y="120" width="225" height="60" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="811.5" y="148" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Telegram</text>
+    <text x="811.5" y="167" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Приватный чат</text>
+    <rect x="330" y="120" width="300" height="65" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="480" y="150.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">BarmaleyAI</text>
+    <text x="480" y="169.5" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Персональный ассистент</text>
+    <rect x="24" y="303" width="206" height="64" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="127" y="333" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">PostgreSQL</text>
+    <text x="127" y="352" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Состояние и память</text>
+    <rect x="259" y="303" width="206" height="64" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="362" y="333" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">LiteLLM</text>
+    <text x="362" y="352" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Маршрутизация и бюджет</text>
+    <rect x="494" y="303" width="206" height="64" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="597" y="333" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Docker Engine</text>
+    <text x="597" y="352" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Изоляция</text>
+    <rect x="729" y="303" width="206" height="64" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="832" y="333" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Jaeger</text>
+    <text x="832" y="352" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Трассировка</text>
+    <rect x="259" y="394" width="206" height="42" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="362" y="420.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">LLM / embeddings</text>
+  </g>
+</svg>

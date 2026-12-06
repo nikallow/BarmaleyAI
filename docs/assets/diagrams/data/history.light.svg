@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1050" height="215" viewBox="0 0 1050 215" role="img" aria-labelledby="title desc">
+  <title id="title">История и события</title>
+  <desc id="desc">Task 10 и Task 13 образуют непрерывные transcripts. События Task 12 могут располагаться в разных частях истории. Summary не разрывает transcript.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#64748b"/></marker></defs>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <rect x="12" y="20" width="450" height="125" rx="9" fill="none" stroke="#64748b" stroke-opacity="0.65" stroke-dasharray="5 4"/>
+    <text x="24" y="36" font-size="12" font-weight="400" text-anchor="start" fill="#59636e">Transcript Task 10</text>
+    <rect x="678" y="20" width="228" height="125" rx="9" fill="none" stroke="#64748b" stroke-opacity="0.65" stroke-dasharray="5 4"/>
+    <text x="690" y="36" font-size="12" font-weight="400" text-anchor="start" fill="#59636e">Transcript Task 13</text>
+    <path d="M 120 85 L 131 85" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 231 85 L 242 85" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 342 85 L 353 85" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 453 85 L 464 85" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 564 85 L 575 85" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 675 85 L 686 85" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 786 85 L 797 85" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 897 85 L 908 85" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <rect x="20" y="50" width="100" height="70" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="70" y="82" font-size="14" font-weight="600" text-anchor="middle" fill="#24292f">1 · user</text>
+    <text x="70" y="99" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Task 10</text>
+    <rect x="131" y="50" width="100" height="70" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="181" y="82" font-size="14" font-weight="600" text-anchor="middle" fill="#24292f">2 · call</text>
+    <text x="181" y="99" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Task 10</text>
+    <rect x="242" y="50" width="100" height="70" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="292" y="82" font-size="14" font-weight="600" text-anchor="middle" fill="#24292f">3 · tool</text>
+    <text x="292" y="99" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Task 10</text>
+    <rect x="353" y="50" width="100" height="70" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="403" y="82" font-size="14" font-weight="600" text-anchor="middle" fill="#24292f">4 · answer</text>
+    <text x="403" y="99" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Task 10</text>
+    <rect x="464" y="50" width="100" height="70" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="514" y="82" font-size="14" font-weight="600" text-anchor="middle" fill="#24292f">5 · event</text>
+    <text x="514" y="99" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Task 11</text>
+    <rect x="575" y="50" width="100" height="70" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="625" y="82" font-size="14" font-weight="600" text-anchor="middle" fill="#24292f">6 · event</text>
+    <text x="625" y="99" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Task 12</text>
+    <rect x="686" y="50" width="100" height="70" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="736" y="82" font-size="14" font-weight="600" text-anchor="middle" fill="#24292f">7 · user</text>
+    <text x="736" y="99" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Task 13</text>
+    <rect x="797" y="50" width="100" height="70" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="847" y="82" font-size="14" font-weight="600" text-anchor="middle" fill="#24292f">8 · answer</text>
+    <text x="847" y="99" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Task 13</text>
+    <rect x="908" y="50" width="100" height="70" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="958" y="82" font-size="14" font-weight="600" text-anchor="middle" fill="#24292f">9 · event</text>
+    <text x="958" y="99" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Task 12</text>
+  </g>
+</svg>

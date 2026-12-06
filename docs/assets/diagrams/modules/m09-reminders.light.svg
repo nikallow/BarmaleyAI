@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="300" viewBox="0 0 900 300" role="img" aria-labelledby="title desc">
+  <title id="title">Reminders</title>
+  <desc id="desc">Управление расписанием и Scheduler независимы от Agent Worker. Persistence фиксирует расписание и outbox, Channels отправляет уведомление.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#64748b"/></marker></defs>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <path d="M 305 40 L 367.5 40 L 367.5 142 L 430 142" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 225 172 L 225 226" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 470 142 L 450 142 L 450 252 L 430 252" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 675 172 L 675 226" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <rect x="305" y="16" width="290" height="48" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="450" y="45.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">M06 · Tool System</text>
+    <rect x="20" y="112" width="410" height="60" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="225" y="140" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Reminder operations</text>
+    <text x="225" y="159" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Create / list / cancel</text>
+    <rect x="470" y="112" width="410" height="60" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="675" y="140" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Scheduler</text>
+    <text x="675" y="159" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Каждые 10 с</text>
+    <rect x="20" y="226" width="410" height="52" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="225" y="257.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">M10 · Persistence</text>
+    <rect x="470" y="226" width="410" height="52" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="675" y="250" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Delivery outbox</text>
+    <text x="675" y="269" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">M01 · Telegram sender</text>
+  </g>
+</svg>

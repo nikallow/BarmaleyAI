@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="205" viewBox="0 0 820 205" role="img" aria-labelledby="title desc">
+  <title id="title">Журнал эффектов</title>
+  <desc id="desc">Intent фиксируется до действия. Затем записывается известный либо неизвестный исход. Существующий intent не разрешает повтор.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#64748b"/></marker></defs>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <path d="M 295 42 L 277.5 42 L 277.5 157.5 L 260 157.5" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 410 68 L 410 130" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 525 42 L 542.5 42 L 542.5 157.5 L 560 157.5" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <rect x="295" y="16" width="230" height="52" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="410" y="47.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">pending</text>
+    <rect x="20" y="130" width="240" height="55" rx="8" fill="#eaf5ed" stroke="#16803d" stroke-width="1.4"/>
+    <text x="140" y="163" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">succeeded</text>
+    <rect x="290" y="130" width="240" height="55" rx="8" fill="#fceff0" stroke="#c72b35" stroke-width="1.4"/>
+    <text x="410" y="163" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">failed</text>
+    <rect x="560" y="130" width="240" height="55" rx="8" fill="#fff5df" stroke="#9a6700" stroke-width="1.4"/>
+    <text x="680" y="163" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">uncertain</text>
+  </g>
+</svg>

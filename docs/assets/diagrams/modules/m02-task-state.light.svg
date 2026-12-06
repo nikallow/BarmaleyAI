@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="375" viewBox="0 0 900 375" role="img" aria-labelledby="title desc">
+  <title id="title">Состояния Task</title>
+  <desc id="desc">queued → running, failed или cancelled. running → completed, failed, cancelled или uncertain. Запрос отмены является отдельным признаком.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#64748b"/></marker></defs>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <path d="M 450 68 L 450 119" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 345 42 L 10 42 L 10 256 L 339 256 L 339 294" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 555 42 L 890 42 L 890 271 L 563 271 L 563 294" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 450 171 L 450 216 L 115 216 L 115 294" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 450 171 L 450 216 L 339 216 L 339 294" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 450 171 L 450 216 L 563 216 L 563 294" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 450 171 L 450 216 L 787 216 L 787 294" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <rect x="345" y="16" width="210" height="52" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="450" y="47.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">queued</text>
+    <rect x="345" y="119" width="210" height="52" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="450" y="143" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">running</text>
+    <text x="450" y="162" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Worker владеет задачей</text>
+    <rect x="20" y="294" width="190" height="54" rx="8" fill="#eaf5ed" stroke="#16803d" stroke-width="1.4"/>
+    <text x="115" y="326.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">completed</text>
+    <rect x="244" y="294" width="190" height="54" rx="8" fill="#fceff0" stroke="#c72b35" stroke-width="1.4"/>
+    <text x="339" y="326.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">failed</text>
+    <rect x="468" y="294" width="190" height="54" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="563" y="326.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">cancelled</text>
+    <rect x="692" y="294" width="190" height="54" rx="8" fill="#fff5df" stroke="#9a6700" stroke-width="1.4"/>
+    <text x="787" y="326.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">uncertain</text>
+    <rect x="466.852" y="83" width="42.2969" height="16" rx="3" fill="#ffffff"/>
+    <text x="488" y="95" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">claim</text>
+    <rect x="108.219" y="18" width="95.5625" height="16" rx="3" fill="#ffffff"/>
+    <text x="156" y="30" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">срок очереди</text>
+    <rect x="742.016" y="18" width="55.9688" height="16" rx="3" fill="#ffffff"/>
+    <text x="770" y="30" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">отмена</text>
+  </g>
+</svg>

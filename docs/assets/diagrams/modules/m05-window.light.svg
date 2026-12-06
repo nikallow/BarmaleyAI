@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="475" viewBox="0 0 900 475" role="img" aria-labelledby="title desc">
+  <title id="title">Состав контекста</title>
+  <desc id="desc">Сообщения, tool definitions и резерв вместе должны помещаться в окно модели. Порядок блоков на схеме логический, а не точное wire-представление.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#64748b"/></marker></defs>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <rect x="20" y="18" width="610" height="44" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="325" y="45.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Системная политика</text>
+    <rect x="20" y="76" width="610" height="44" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="325" y="96" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">AGENTS.md</text>
+    <text x="325" y="115" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Применимые области</text>
+    <rect x="20" y="134" width="610" height="44" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="325" y="154" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Skills</text>
+    <text x="325" y="173" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Каталог и активированные инструкции</text>
+    <rect x="20" y="192" width="610" height="44" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="325" y="212" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Summary</text>
+    <text x="325" y="231" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Сжатый префикс истории</text>
+    <rect x="20" y="250" width="610" height="44" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="325" y="270" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Memory hits</text>
+    <text x="325" y="289" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">До пяти воспоминаний</text>
+    <rect x="20" y="308" width="610" height="44" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="325" y="328" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">History</text>
+    <text x="325" y="347" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Несжатые завершённые группы</text>
+    <rect x="20" y="366" width="610" height="44" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="325" y="386" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Current Turn</text>
+    <text x="325" y="405" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Запрос / tool calls / results</text>
+    <rect x="672" y="18" width="208" height="92" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="776" y="62" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Tool definitions</text>
+    <text x="776" y="81" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Отдельное поле запроса</text>
+    <rect x="672" y="324" width="208" height="86" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="776" y="365" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Output reserve</text>
+    <text x="776" y="384" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Ответ и запас</text>
+  </g>
+</svg>

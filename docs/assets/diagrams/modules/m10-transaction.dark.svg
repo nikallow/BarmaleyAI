@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="112" viewBox="0 0 1000 112" role="img" aria-labelledby="title desc">
+  <title id="title">Внешний эффект</title>
+  <desc id="desc">Нет общей транзакции между PostgreSQL и файлом или Telegram. Неопределённый исход не повторяется автоматически.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#8b949e"/></marker></defs>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <path d="M 317.333 55.5 L 351.333 55.5" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 648.667 55.5 L 682.667 55.5" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <rect x="20" y="18" width="297.333" height="75" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="168.667" y="53.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">Транзакция 1</text>
+    <text x="168.667" y="72.5" font-size="12.5" font-weight="400" text-anchor="middle" fill="#9ba7b5">Записать intent / commit</text>
+    <rect x="351.333" y="18" width="297.333" height="75" rx="8" fill="#153638" stroke="#2dd4bf" stroke-width="1.4"/>
+    <text x="500" y="53.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">Внешняя операция</text>
+    <text x="500" y="72.5" font-size="12.5" font-weight="400" text-anchor="middle" fill="#9ba7b5">Без SQL-транзакции</text>
+    <rect x="682.667" y="18" width="297.333" height="75" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="831.333" y="53.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">Транзакция 2</text>
+    <text x="831.333" y="72.5" font-size="12.5" font-weight="400" text-anchor="middle" fill="#9ba7b5">Записать исход / commit</text>
+  </g>
+</svg>

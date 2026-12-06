@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="350" viewBox="0 0 900 350" role="img" aria-labelledby="title desc">
+  <title id="title">Model Gateway и LiteLLM</title>
+  <desc id="desc">Все модельные запросы проходят через LiteLLM. Контекст и ядро не обращаются к провайдерам напрямую.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#64748b"/></marker></defs>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <path d="M 430 45 L 340 45 L 340 141 L 250 141" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 470 45 L 560 45 L 560 141 L 650 141" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 450 170 L 450 210" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 250 239 L 340 239 L 340 319 L 430 319" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 650 239 L 560 239 L 560 319 L 470 319" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <rect x="20" y="16" width="410" height="58" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="225" y="43" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">M03 · Agent Core</text>
+    <text x="225" y="62" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Chat completion</text>
+    <rect x="470" y="16" width="410" height="58" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="675" y="43" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">M05 · Context &amp; Memory</text>
+    <text x="675" y="62" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Compaction / embeddings / token count</text>
+    <rect x="250" y="112" width="400" height="58" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="450" y="139" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">M04 · Model Gateway</text>
+    <text x="450" y="158" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">HTTP / JSON</text>
+    <rect x="250" y="210" width="400" height="58" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="450" y="237" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">LiteLLM Proxy</text>
+    <text x="450" y="256" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Routing · Budget · Usage</text>
+    <rect x="20" y="298" width="410" height="42" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="225" y="324.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Chat provider</text>
+    <rect x="470" y="298" width="410" height="42" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="675" y="324.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Embedding provider</text>
+  </g>
+</svg>

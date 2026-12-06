@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="335" viewBox="0 0 920 335" role="img" aria-labelledby="title desc">
+  <title id="title">Явная память и поиск</title>
+  <desc id="desc">Сохранение и поиск используют совместимое пространство embeddings. Поиск выполняется один раз при начале Turn.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#64748b"/></marker></defs>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <path d="M 260 47.5 L 340 47.5" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 580 47.5 L 660 47.5" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 260 252.5 L 340 252.5" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 580 252.5 L 620 252.5 L 620 152.5 L 660 152.5" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 780 75 L 780 125" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 780 180 L 780 225" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <rect x="20" y="20" width="240" height="55" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="140" y="45.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">/remember 42</text>
+    <text x="140" y="64.5" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Исходное сообщение</text>
+    <rect x="340" y="20" width="240" height="55" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="460" y="45.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Embedding</text>
+    <text x="460" y="64.5" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Gateway</text>
+    <rect x="660" y="20" width="240" height="55" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="780" y="45.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">pgvector</text>
+    <text x="780" y="64.5" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Текст + вектор</text>
+    <rect x="20" y="225" width="240" height="55" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="140" y="250.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Новый запрос</text>
+    <text x="140" y="269.5" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Turn</text>
+    <rect x="340" y="225" width="240" height="55" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="460" y="250.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Embedding</text>
+    <text x="460" y="269.5" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Gateway</text>
+    <rect x="660" y="125" width="240" height="55" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="780" y="150.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Поиск top-5</text>
+    <text x="780" y="169.5" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Owner / space</text>
+    <rect x="660" y="225" width="240" height="55" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="780" y="250.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">Контекст LLM</text>
+    <text x="780" y="269.5" font-size="12.5" font-weight="400" text-anchor="middle" fill="#59636e">Memory hits</text>
+  </g>
+</svg>

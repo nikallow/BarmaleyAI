@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="260" viewBox="0 0 820 260" role="img" aria-labelledby="title desc">
+  <title id="title">Общая очередь доставки</title>
+  <desc id="desc">Запись доставки создаётся в одной транзакции с результатом Task или передачей Reminder. Sender независимо отправляет её.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#8b949e"/></marker></defs>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <path d="M 390 43 L 292.5 43 L 292.5 131 L 195 131" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 430 43 L 527.5 43 L 527.5 131 L 625 131" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 410 158 L 410 202" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <rect x="20" y="16" width="370" height="54" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="205" y="48.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">Результат Telegram Task</text>
+    <rect x="430" y="16" width="370" height="54" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="615" y="48.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">Наступившее напоминание</text>
+    <rect x="195" y="104" width="430" height="54" rx="8" fill="#153638" stroke="#2dd4bf" stroke-width="1.4"/>
+    <text x="410" y="129" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">Delivery outbox</text>
+    <text x="410" y="148" font-size="12.5" font-weight="400" text-anchor="middle" fill="#9ba7b5">Transactional outbox</text>
+    <rect x="195" y="202" width="430" height="48" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="410" y="231.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">Telegram sender</text>
+  </g>
+</svg>

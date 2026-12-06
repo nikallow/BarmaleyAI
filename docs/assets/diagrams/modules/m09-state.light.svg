@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="310" viewBox="0 0 900 310" role="img" aria-labelledby="title desc">
+  <title id="title">Состояния напоминания</title>
+  <desc id="desc">scheduled → delivering или cancelled. delivering → delivered, failed или uncertain. Терминальные напоминания автоматически не активируются.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#64748b"/></marker></defs>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <path d="M 450 66 L 450 117" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 565 41 L 790 41 L 790 117" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 335 142 L 307.5 142 L 307.5 269 L 280 269" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 450 167 L 450 244" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 565 142 L 592.5 142 L 592.5 269 L 620 269" stroke="#64748b" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <rect x="335" y="16" width="230" height="50" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="450" y="46.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">scheduled</text>
+    <rect x="335" y="117" width="230" height="50" rx="8" fill="#e8f5f2" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="450" y="147.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">delivering</text>
+    <rect x="700" y="117" width="180" height="50" rx="8" fill="#f3f5f7" stroke="#64748b" stroke-width="1.4"/>
+    <text x="790" y="147.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">cancelled</text>
+    <rect x="20" y="244" width="260" height="50" rx="8" fill="#eaf5ed" stroke="#16803d" stroke-width="1.4"/>
+    <text x="150" y="274.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">delivered</text>
+    <rect x="320" y="244" width="260" height="50" rx="8" fill="#fceff0" stroke="#c72b35" stroke-width="1.4"/>
+    <text x="450" y="274.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">failed</text>
+    <rect x="620" y="244" width="260" height="50" rx="8" fill="#fff5df" stroke="#9a6700" stroke-width="1.4"/>
+    <text x="750" y="274.5" font-size="16" font-weight="600" text-anchor="middle" fill="#24292f">uncertain</text>
+    <rect x="483.195" y="80" width="103.609" height="16" rx="3" fill="#ffffff"/>
+    <text x="535" y="92" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">Срок наступил</text>
+    <rect x="706.961" y="16" width="58.0781" height="16" rx="3" fill="#ffffff"/>
+    <text x="736" y="28" font-size="12" font-weight="400" text-anchor="middle" fill="#59636e">Отмена</text>
+  </g>
+</svg>

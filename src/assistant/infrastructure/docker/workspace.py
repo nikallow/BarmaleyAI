@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Literal, assert_never, override
 from uuid import uuid4
 
-from assistant.domain.errors import PersistenceError, UnavailableError
+from opentelemetry.trace import Span, Tracer
+
+from assistant.domain.errors import AssistantError, PersistenceError, UnavailableError
 from assistant.domain.identity import Scope
 from assistant.domain.json import Object, encode_json, object_value, parse_json
 from assistant.domain.time import Deadline
@@ -37,8 +39,26 @@ from assistant.infrastructure.docker.runtime import (
     validate_workspace_path,
 )
 from assistant.tools.ports import EffectObserver, WorkspaceBackend
+from assistant.tracing import get_tracer, mark_span_error, safe_span, sanitize_code, set_span_attributes
 
 _log = logging.getLogger(__name__)
+_DOCKER_ERROR_CODES = frozenset(
+    {
+        "cleanup_cancelled",
+        "cleanup_error",
+        "cleanup_unconfirmed",
+        "docker_blocked",
+        "docker_leftover_containers",
+        "docker_unavailable",
+        "store_unavailable",
+        "workspace_unavailable",
+    }
+)
+
+
+def _tracer() -> Tracer:
+    return get_tracer("assistant.infrastructure.docker.workspace")
+
 
 FS_HELPER_PATH = "/opt/sandbox/fs_helper.py"
 SHELL_HELPER_PATH = "/opt/sandbox/shell_helper.py"
@@ -334,10 +354,17 @@ class _WorkspaceContainer:
     """Track one Docker operation through creation, attach, inspection and cleanup."""
 
     def __init__(
-        self, runtime: DockerContainerRuntime, host: str, *, deadline: Deadline, max_output_bytes: int
+        self,
+        runtime: DockerContainerRuntime,
+        host: str,
+        *,
+        profile_mode: Literal["workspace_read", "workspace_write"],
+        deadline: Deadline,
+        max_output_bytes: int,
     ) -> None:
         self._runtime = runtime
         self._host = host
+        self._profile_mode = profile_mode
         self._deadline = deadline
         self._max_output_bytes = max_output_bytes
         self._name = f"{WORKSPACE_CONTAINER_PREFIX}{uuid4().hex}"
@@ -374,31 +401,65 @@ class _WorkspaceContainer:
             self._diagnostic = f"Failed to execute container: {exc}"
 
     async def _create(self, argv: list[str]) -> bool:
-        rc, _, err, timed_out = await run_bounded_docker_command(argv, deadline=self._deadline, env=self._env)
+        with safe_span(_tracer(), "docker.create", attributes={"assistant.docker.profile": self._profile_mode}) as span:
+            try:
+                rc, _, err, timed_out = await run_bounded_docker_command(argv, deadline=self._deadline, env=self._env)
+            except asyncio.CancelledError:
+                set_span_attributes(span, {"assistant.docker.created": False})
+                mark_span_error(span, error_code="cancelled")
+                raise
 
-        if timed_out:
-            self._outcome = "timeout"
-            self._diagnostic = "Container execution timed out."
-            return False
-        if rc is None:
-            self._needs_cleanup = False
-            self._outcome = "unavailable"
-            self._diagnostic = err
-            return False
-        if rc != 0:
-            self._interrupted_create = not (rc > 0 and err.lstrip().startswith("Error response from daemon:"))
-            self._outcome = "unavailable"
-            self._diagnostic = err.strip() or f"docker create failed with exit code {rc}."
-            return False
+            if timed_out:
+                self._outcome = "timeout"
+                self._diagnostic = "Container execution timed out."
+                set_span_attributes(span, {"assistant.docker.created": False})
+                mark_span_error(span, error_code="timeout")
+                return False
+            if rc is None:
+                self._needs_cleanup = False
+                self._outcome = "unavailable"
+                self._diagnostic = err
+                set_span_attributes(span, {"assistant.docker.created": False})
+                mark_span_error(span, error_code="docker_unavailable")
+                return False
+            if rc != 0:
+                self._interrupted_create = not (rc > 0 and err.lstrip().startswith("Error response from daemon:"))
+                self._outcome = "unavailable"
+                self._diagnostic = err.strip() or f"docker create failed with exit code {rc}."
+                set_span_attributes(span, {"assistant.docker.created": False})
+                mark_span_error(span, error_code="docker_unavailable")
+                return False
 
-        self._interrupted_create = False
-        if self._deadline.remaining() <= 0:
-            self._outcome = "timeout"
-            self._diagnostic = "Container execution timed out."
-            return False
-        return True
+            self._interrupted_create = False
+            if self._deadline.remaining() <= 0:
+                self._outcome = "timeout"
+                self._diagnostic = "Container execution timed out."
+                set_span_attributes(span, {"assistant.docker.created": True})
+                mark_span_error(span, error_code="timeout")
+                return False
+
+            set_span_attributes(span, {"assistant.docker.created": True})
+            return True
 
     async def _attach(self, stdin_bytes: bytes) -> None:
+        with safe_span(_tracer(), "docker.start", attributes={"assistant.docker.profile": self._profile_mode}) as span:
+            try:
+                await self._attach_process(stdin_bytes, span)
+            except TimeoutError:
+                set_span_attributes(span, {"assistant.docker.truncated": self._output_limit.is_set()})
+                mark_span_error(span, error_code="timeout")
+                raise
+            except asyncio.CancelledError:
+                set_span_attributes(span, {"assistant.docker.truncated": self._output_limit.is_set()})
+                mark_span_error(span, error_code="cancelled")
+                raise
+            except OSError:
+                mark_span_error(span, error_code="runner_error")
+                raise
+
+            set_span_attributes(span, {"assistant.docker.truncated": self._output_limit.is_set()})
+
+    async def _attach_process(self, stdin_bytes: bytes, span: object) -> None:
         async with asyncio.timeout(self._deadline.remaining()):
             process = await asyncio.create_subprocess_exec(
                 self._runtime.docker_bin,
@@ -417,6 +478,8 @@ class _WorkspaceContainer:
             stdin, stdout, stderr = process.stdin, process.stdout, process.stderr
             if stdin is None or stdout is None or stderr is None:
                 self._diagnostic = "Container stdio streams are unavailable."
+                if isinstance(span, Span):
+                    mark_span_error(span, error_code="runner_error")
                 return
 
             pending = (
@@ -487,47 +550,118 @@ class _WorkspaceContainer:
         if not self._needs_cleanup:
             return "not_started", False
 
-        task = asyncio.create_task(
-            cleanup_docker_container(
-                self._runtime.docker_bin,
-                self._name,
-                self._process,
-                docker_host=self._host,
-                budget=self._runtime.limits.cleanup_timeout,
-                env=self._env,
-                interrupted_create=self._interrupted_create,
+        with safe_span(
+            _tracer(),
+            "docker.cleanup",
+            attributes={"assistant.docker.profile": self._profile_mode},
+        ) as span:
+            task = asyncio.create_task(
+                cleanup_docker_container(
+                    self._runtime.docker_bin,
+                    self._name,
+                    self._process,
+                    docker_host=self._host,
+                    budget=self._runtime.limits.cleanup_timeout,
+                    env=self._env,
+                    interrupted_create=self._interrupted_create,
+                )
             )
-        )
-        cancelled = False
+            cancelled = False
 
-        while not task.done():
-            try:
-                await asyncio.wait((task,))
-            except asyncio.CancelledError:
-                cancelled = True
+            while not task.done():
+                try:
+                    await asyncio.wait((task,))
+                except asyncio.CancelledError:
+                    cancelled = True
 
-        if task.cancelled():
-            reason = "Cleanup task was cancelled before confirmation."
-            self._runtime.mark_blocked(f"Cleanup unconfirmed for container {self._name}: {reason}")
-            _log.error("container_cleanup_failed", extra={"reason": f"{self._name}: {reason}"})
+            if task.cancelled():
+                reason = "Cleanup task was cancelled before confirmation."
+                self._runtime.mark_blocked(
+                    f"Cleanup unconfirmed for container {self._name}: {reason}",
+                    error_code="cleanup_cancelled",
+                )
+                set_span_attributes(
+                    span,
+                    {
+                        "assistant.cleanup.status": "unconfirmed",
+                        "assistant.docker.cancelled": cancelled,
+                        "assistant.docker.blocked": True,
+                    },
+                )
+                mark_span_error(span, error_code="cleanup_cancelled")
+                _log.error(
+                    "container_cleanup_failed",
+                    extra={"cleanup": "unconfirmed", "error_code": "cleanup_cancelled"},
+                )
+                return "unconfirmed", cancelled
+
+            exc = task.exception()
+            if exc is not None:
+                if not isinstance(exc, Exception):
+                    self._runtime.mark_blocked(
+                        f"Cleanup interrupted for container {self._name}: {type(exc).__name__}",
+                        error_code="cleanup_cancelled",
+                    )
+                    set_span_attributes(
+                        span,
+                        {
+                            "assistant.cleanup.status": "unconfirmed",
+                            "assistant.docker.cancelled": cancelled,
+                            "assistant.docker.blocked": True,
+                        },
+                    )
+                    mark_span_error(span, error_code="cleanup_cancelled")
+                    raise exc
+                reason = f"{type(exc).__name__}: {exc}"
+                self._runtime.mark_blocked(
+                    f"Cleanup unconfirmed for container {self._name}: {reason}",
+                    error_code="cleanup_error",
+                )
+                set_span_attributes(
+                    span,
+                    {
+                        "assistant.cleanup.status": "unconfirmed",
+                        "assistant.docker.cancelled": cancelled,
+                        "assistant.docker.blocked": True,
+                    },
+                )
+                mark_span_error(span, error_code="cleanup_error")
+                _log.error(
+                    "container_cleanup_failed",
+                    extra={"cleanup": "unconfirmed", "error_code": "cleanup_error"},
+                )
+                return "unconfirmed", cancelled
+
+            result = task.result()
+            if result.confirmed:
+                set_span_attributes(
+                    span,
+                    {
+                        "assistant.cleanup.status": "confirmed",
+                        "assistant.docker.cancelled": cancelled,
+                        "assistant.docker.blocked": self._runtime.is_blocked,
+                    },
+                )
+                return "confirmed", cancelled
+
+            self._runtime.mark_blocked(
+                f"Cleanup unconfirmed for container {self._name}: {result.reason}",
+                error_code="cleanup_unconfirmed",
+            )
+            set_span_attributes(
+                span,
+                {
+                    "assistant.cleanup.status": "unconfirmed",
+                    "assistant.docker.cancelled": cancelled,
+                    "assistant.docker.blocked": True,
+                },
+            )
+            mark_span_error(span, error_code="cleanup_unconfirmed")
+            _log.error(
+                "container_cleanup_failed",
+                extra={"cleanup": "unconfirmed", "error_code": "cleanup_unconfirmed"},
+            )
             return "unconfirmed", cancelled
-
-        exc = task.exception()
-        if exc is not None:
-            if not isinstance(exc, Exception):
-                self._runtime.mark_blocked(f"Cleanup interrupted for container {self._name}: {type(exc).__name__}")
-                raise exc
-            reason = f"{type(exc).__name__}: {exc}"
-            self._runtime.mark_blocked(f"Cleanup unconfirmed for container {self._name}: {reason}")
-            _log.error("container_cleanup_failed", extra={"reason": f"{self._name}: {reason}"})
-            return "unconfirmed", cancelled
-
-        result = task.result()
-        if result.confirmed:
-            return "confirmed", cancelled
-
-        self._runtime.mark_blocked(f"Cleanup unconfirmed for container {self._name}: {result.reason}")
-        return "unconfirmed", cancelled
 
     @staticmethod
     async def _write_stdin(stdin: asyncio.StreamWriter, data: bytes) -> None:
@@ -686,41 +820,120 @@ class DockerWorkspaceBackend:
         observe: EffectObserver | None = None,
     ) -> OperationResult:
         is_write = request.operation == "file_replace"
-        resolved = self._resolve_workspace_for_execution(scope)
-        if isinstance(resolved, str):
-            content: Object = {"code": "unavailable", "message": resolved}
-            effect = EffectObservation("failed", content) if is_write else None
-            return OperationResult("unavailable", content, effect=effect, cleanup="not_started")
+        profile_mode: Literal["workspace_read", "workspace_write"] = "workspace_write" if is_write else "workspace_read"
+        span_attrs: dict[str, str] = {
+            "assistant.docker.operation": request.operation,
+            "assistant.docker.profile": profile_mode,
+        }
+        if request.operation == "shell_run":
+            span_attrs["assistant.docker.shell"] = self._shell
 
-        workspace_path, docker_host, image_id = resolved
+        with safe_span(_tracer(), "docker.workspace", attributes=span_attrs) as span:
+            resolved = self._resolve_workspace_for_execution(scope)
+            if isinstance(resolved, str):
+                content: Object = {"code": "unavailable", "message": resolved}
+                effect = EffectObservation("failed", content) if is_write else None
+                set_span_attributes(
+                    span,
+                    {
+                        "assistant.docker.status": "unavailable",
+                        "assistant.cleanup.status": "not_started",
+                        "assistant.docker.blocked": self._runtime.is_blocked,
+                    },
+                )
+                mark_span_error(span, error_code="docker_blocked" if self._runtime.is_blocked else "docker_unavailable")
+                return OperationResult("unavailable", content, effect=effect, cleanup="not_started")
 
-        if deadline.remaining() <= 0:
-            content = {"code": "timeout", "message": "Execution deadline already expired."}
-            effect = EffectObservation("failed", content) if is_write else None
-            return OperationResult("failed", content, effect=effect, cleanup="not_started")
+            workspace_path, docker_host, image_id = resolved
 
-        temp_name = f".barmaley_tmp_{uuid4().hex}" if is_write else None
-        stdin_or_err = self._prepare_stdin(request, temp_name=temp_name)
-        if isinstance(stdin_or_err, OperationResult):
-            return stdin_or_err
+            if deadline.remaining() <= 0:
+                content = {"code": "timeout", "message": "Execution deadline already expired."}
+                effect = EffectObservation("failed", content) if is_write else None
+                set_span_attributes(
+                    span,
+                    {
+                        "assistant.docker.status": "failed",
+                        "assistant.cleanup.status": "not_started",
+                        "assistant.docker.blocked": self._runtime.is_blocked,
+                    },
+                )
+                mark_span_error(span, error_code="timeout")
+                return OperationResult("failed", content, effect=effect, cleanup="not_started")
 
-        container = _WorkspaceContainer(
-            self._runtime,
-            docker_host,
-            deadline=deadline.limit(self._runtime.limits.operation_timeout),
-            max_output_bytes=self._max_output_bytes,
-        )
-        profile = self._profile(request.operation, workspace_path, image_id)
+            temp_name = f".barmaley_tmp_{uuid4().hex}" if is_write else None
+            stdin_or_err = self._prepare_stdin(request, temp_name=temp_name)
+            if isinstance(stdin_or_err, OperationResult):
+                set_span_attributes(
+                    span,
+                    {
+                        "assistant.docker.status": stdin_or_err.status,
+                        "assistant.cleanup.status": stdin_or_err.cleanup,
+                    },
+                )
+                mark_span_error(span, error_code="invalid_args" if stdin_or_err.status == "failed" else "input_limit")
+                return stdin_or_err
 
-        return await self._run_container(
-            container,
-            profile,
-            stdin_or_err,
-            request=request,
-            workspace_path=workspace_path,
-            temp_name=temp_name,
-            observe=observe,
-        )
+            container = _WorkspaceContainer(
+                self._runtime,
+                docker_host,
+                profile_mode=profile_mode,
+                deadline=deadline.limit(self._runtime.limits.operation_timeout),
+                max_output_bytes=self._max_output_bytes,
+            )
+            profile = self._profile(request.operation, workspace_path, image_id)
+
+            try:
+                op_result = await self._run_container(
+                    container,
+                    profile,
+                    stdin_or_err,
+                    request=request,
+                    workspace_path=workspace_path,
+                    temp_name=temp_name,
+                    observe=observe,
+                )
+            except OperationCancelledError as exc:
+                set_span_attributes(
+                    span,
+                    {
+                        "assistant.docker.status": exc.result.status,
+                        "assistant.cleanup.status": exc.result.cleanup,
+                        "assistant.docker.cancelled": True,
+                        "assistant.docker.blocked": self._runtime.is_blocked,
+                    },
+                )
+                err_code = "cleanup_unconfirmed" if exc.result.cleanup == "unconfirmed" else "cancelled"
+                mark_span_error(span, error_code=err_code)
+                raise
+            except (PersistenceError, AssistantError) as exc:
+                set_span_attributes(span, {"assistant.docker.blocked": self._runtime.is_blocked})
+                mark_span_error(
+                    span,
+                    error_code=sanitize_code(exc.failure.code, _DOCKER_ERROR_CODES, fallback="docker_error"),
+                )
+                raise
+            except asyncio.CancelledError:
+                set_span_attributes(
+                    span,
+                    {"assistant.docker.cancelled": True, "assistant.docker.blocked": self._runtime.is_blocked},
+                )
+                mark_span_error(span, error_code="cancelled")
+                raise
+
+            set_span_attributes(
+                span,
+                {
+                    "assistant.docker.status": op_result.status,
+                    "assistant.cleanup.status": op_result.cleanup,
+                    "assistant.docker.blocked": self._runtime.is_blocked,
+                },
+            )
+            if op_result.cleanup == "unconfirmed":
+                mark_span_error(span, error_code="cleanup_unconfirmed")
+            elif op_result.status != "ok":
+                mark_span_error(span, error_code=f"docker_{op_result.status}")
+
+            return op_result
 
     @staticmethod
     async def _run_container(

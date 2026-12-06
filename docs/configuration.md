@@ -100,7 +100,28 @@ Shell выбирается при запуске: `bash` или `pwsh`. Обра
 | Telegram | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_USER_ID`, `TELEGRAM_CHAT_ID` |
 | Наблюдаемость | `ASSISTANT_LOG_LEVEL`, `OTEL_EXPORTER_OTLP_ENDPOINT` |
 
-Context window задаётся оператором по фактической модели. Embedding alias и space задаются вместе или оба остаются пустыми. Space должен однозначно определять совместимость векторов, включая размерность и ревизию модели. В отдельной конфигурации LiteLLM добавляется маршрут embeddings только после проверки API. Команда check-config проверяет синтаксис настроек, а не доступность внешних сервисов.
+`ASSISTANT_LOG_LEVEL` задаёт уровень структурированных JSON Lines логов в `stderr` (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`, по умолчанию `INFO`), не смешивая диагностику с пользовательским выводом CLI в `stdout`.
+
+`OTEL_EXPORTER_OTLP_ENDPOINT` задаёт базовый URL OTLP/HTTP-получателя (например, `http://127.0.0.1:4318`, итоговый путь экспорта `/v1/traces`). Пустое значение отключает трассировку, не создавая экспортер и фоновые потоки. Настройка проверяется на схему `http` или `https`, корректные имя хоста и порт, отсутствие встроенных учётных данных, параметров запроса, фрагмента, пробельных символов и готового суффикса `/v1/traces`. Ошибки разбора URL (например, незакрытая IPv6-скобка или некорректный порт) нормализуются в `TracingConfigurationError` без раскрытия исходного значения. При включённой трассировке неподдерживаемые ambient-переменные экспортера (`OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_CERTIFICATE`, `OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_KEY`, `OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY`, `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`, `OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE`) также отклоняются как `TracingConfigurationError`. При ошибке валидации `check-config` и `chat` завершаются ошибкой, а `serve` отключает трассировку с предупреждением `tracing_disabled`, не останавливая остальные сервисы. Явно переданные параметры экспортера, ресурса и семплера не переопределяются произвольными переменными `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_TRACES_SAMPLER`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` и `OTEL_EXPORTER_OTLP_TIMEOUT`. Транспорт экспортера использует выделенную `requests.Session` с `trust_env=False`, соблюдает TLS-верификацию, запрещает перенаправления и игнорирует `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `REQUESTS_CA_BUNDLE` и `CURL_CA_BUNDLE`.
+
+Context window задаётся оператором по фактической модели. Embedding alias и space задаются вместе или оба остаются пустыми. Space должен однозначно определять совместимость векторов, включая размерность и ревизию модели. В отдельной конфигурации LiteLLM добавляется маршрут embeddings только после проверки API. Команда `check-config` проверяет синтаксис настроек, а не доступность внешних сервисов.
+
+## LiteLLM Proxy, virtual keys и бюджет
+
+Базовая конфигурация `deploy/litellm/config.yaml` запускает только маршрут `assistant-chat`, отключает автоматические повторы (`num_retries: 0`) и не сохраняет тексты промптов и ответов в spend logs (`turn_off_message_logging: true`, `store_prompts_in_spend_logs: false`). Для подключения embeddings используется пример `deploy/litellm/config.embeddings.example.yaml`: оператор указывает путь в `LITELLM_CONFIG_PATH` и задаёт `UPSTREAM_EMBEDDING_*` в `deploy/.env`, а в корневом `.env` одновременно задаёт `ASSISTANT_EMBEDDING_MODEL=assistant-embedding` и `ASSISTANT_EMBEDDING_SPACE`.
+
+После запуска `mise run up` локальный LiteLLM Dashboard доступен по адресу `http://127.0.0.1:4000/ui` (вход по `LITELLM_MASTER_KEY`, не публикуется за пределы `127.0.0.1`). Приложение должно использовать отдельный ограниченный virtual key, а не `LITELLM_MASTER_KEY`. Создать ключ можно через UI (**Virtual Keys → Create New Key**) либо через административный API (значение `max_budget` ниже приведено исключительно как пример):
+
+```bash
+curl -X POST http://127.0.0.1:4000/key/generate \
+  -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"key_alias":"barmaley-ai","models":["assistant-chat"],"max_budget":5.0}'
+```
+
+При подключении embeddings добавьте `assistant-embedding` в `models`. Оператор самостоятельно задаёт лимит и при необходимости период бюджета (`budget_duration`). В LiteLLM Dashboard в разделах **Usage** и **Virtual Keys** отображаются количество токенов, расходы по ключу и модели и текущий остаток бюджета.
+
+Финансовый учёт и ограничения выполняет исключительно LiteLLM. Поскольку запись spend logs выполняется асинхронно, а конкурентные запросы проверяются до завершения уже идущих вызовов, `max_budget` ограничивает дальнейшие запросы после фиксации превышения, но не гарантирует абсолютного отсутствия небольшого перерасхода на границе лимита. Если выбранная upstream-модель отсутствует во встроенной таблице тарифов LiteLLM или провайдер использует собственные цены, оператор задаёт тарифы в `model_info` (`input_cost_per_token`, `output_cost_per_token` в USD за один токен, то есть цена за 1 млн токенов, делённая на `1_000_000`). Неизвестная стоимость не считается нулевой, а отсутствие записей в spend logs или неизвестный исход HTTP-вызова не доказывают отсутствие расходов у провайдера.
 
 ## Telegram
 

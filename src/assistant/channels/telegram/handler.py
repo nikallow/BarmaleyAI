@@ -49,7 +49,10 @@ _USER_ERRORS = {
     "workspace_mismatch",
 }
 _EMBEDDING_ERRORS = {
+    "budget_exceeded",
+    "gateway_forbidden",
     "gateway_rejected",
+    "gateway_unauthorized",
     "gateway_unavailable",
     "gateway_rate_limit",
     "invalid_embedding",
@@ -80,7 +83,7 @@ class TelegramHandler:
             if error.failure.code not in _USER_ERRORS:
                 raise
 
-            _log.info("telegram_operation_rejected", extra={"reason": error.failure.code})
+            _log.info("telegram_operation_rejected", extra={"error_code": error.failure.code})
             return TelegramReply(error.failure.message)
 
     async def _message(self, request: RequestKey, text: str) -> TelegramReply:
@@ -176,7 +179,7 @@ class TelegramHandler:
                 if error.failure.code not in _EMBEDDING_ERRORS:
                     raise
 
-                _log.warning("telegram_embedding_failed", extra={"reason": error.failure.code})
+                _log.warning("telegram_embedding_failed", extra={"error_code": error.failure.code})
                 return TelegramReply("Memory was not saved. The embedding operation has no confirmed result.")
 
         return TelegramReply(f"Saved memory {record.id} ({record.visibility}, dim={record.dimension}).")

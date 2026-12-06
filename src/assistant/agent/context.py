@@ -1,16 +1,45 @@
+import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
+
+from opentelemetry.trace import Span, Tracer
 
 from assistant.agent.ports import ContextStore, InstructionProvider, ModelGateway
 from assistant.domain.errors import AssistantError
 from assistant.domain.extensions import ExtensionState
 from assistant.domain.identity import Scope
 from assistant.domain.json import Json, Object, encode_json
-from assistant.domain.memory import HistoryItem, HistorySnapshot, MemoryHit, Summary
+from assistant.domain.memory import Embedding, HistoryItem, HistorySnapshot, MemoryHit, Summary
 from assistant.domain.messages import Message
 from assistant.domain.time import Deadline
+from assistant.tracing import get_tracer, mark_span_error, safe_span, sanitize_code, set_span_attributes
+
+_CONTEXT_ERROR_CODES = frozenset(
+    {
+        "budget_exceeded",
+        "context_too_large",
+        "conversation_not_found",
+        "deadline_exceeded",
+        "gateway_forbidden",
+        "gateway_rate_limit",
+        "gateway_rejected",
+        "gateway_unauthorized",
+        "gateway_unavailable",
+        "invalid_model_response",
+        "store_unavailable",
+        "token_counter_unavailable",
+    }
+)
+
+
+def _tracer() -> Tracer:
+    return get_tracer("assistant.agent.context")
+
+
+def _safe_context_error_code(raw: object) -> str:
+    return sanitize_code(raw, _CONTEXT_ERROR_CODES, fallback="context_error")
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,24 +125,81 @@ class ContextBuilder:
         self._embedding_space = embedding_space
 
     async def begin(self, scope: Scope, text: str, *, deadline: Deadline) -> TurnContext:
-        snapshot = await self._store.history(scope.owner_id, scope.conversation_id)
+        memory_enabled = self._embedding_model is not None and self._embedding_space is not None
+        with safe_span(_tracer(), "context.begin", attributes={"assistant.memory.enabled": memory_enabled}) as span:
+            try:
+                return await self._begin_context(scope, text, deadline=deadline, span=span)
+            except AssistantError as exc:
+                mark_span_error(span, error_code=_safe_context_error_code(exc.failure.code))
+                raise
+            except asyncio.CancelledError:
+                mark_span_error(span, error_code="cancelled")
+                raise
+
+    async def _begin_context(self, scope: Scope, text: str, *, deadline: Deadline, span: object) -> TurnContext:
+        snapshot = await self._load_history(scope)
         extensions = await self._instructions.begin(scope, deadline=deadline)
 
         memories: tuple[MemoryHit, ...] = ()
         if self._embedding_model is not None and self._embedding_space is not None:
             try:
                 embedding = await self._gateway.embed(
-                    text=text, model=self._embedding_model, space=self._embedding_space, deadline=deadline.limit(15)
+                    text=text,
+                    model=self._embedding_model,
+                    space=self._embedding_space,
+                    deadline=deadline.limit(15),
                 )
             except AssistantError:
                 embedding = None
 
             if embedding is not None:
-                memories = await self._store.search_memories(scope, embedding, limit=5)
+                memories = await self._search_memories(scope, embedding)
 
+        if isinstance(span, Span):
+            set_span_attributes(
+                span,
+                {
+                    "assistant.history.item_count": len(snapshot.items),
+                    "assistant.memory.hit_count": len(memories),
+                },
+            )
         return TurnContext(
             self._store, self._gateway, scope, snapshot, extensions, memories, self._limits, self._timezone
         )
+
+    async def _load_history(self, scope: Scope) -> HistorySnapshot:
+        with safe_span(_tracer(), "context.history") as span:
+            try:
+                snapshot = await self._store.history(scope.owner_id, scope.conversation_id)
+            except AssistantError as exc:
+                mark_span_error(span, error_code=_safe_context_error_code(exc.failure.code))
+                raise
+            except asyncio.CancelledError:
+                mark_span_error(span, error_code="cancelled")
+                raise
+
+            set_span_attributes(
+                span,
+                {
+                    "assistant.history.item_count": len(snapshot.items),
+                    "assistant.history.has_summary": snapshot.summary is not None,
+                },
+            )
+            return snapshot
+
+    async def _search_memories(self, scope: Scope, embedding: Embedding) -> tuple[MemoryHit, ...]:
+        with safe_span(_tracer(), "context.memory_search", attributes={"assistant.memory.limit": 5}) as span:
+            try:
+                memories = await self._store.search_memories(scope, embedding, limit=5)
+            except AssistantError as exc:
+                mark_span_error(span, error_code=_safe_context_error_code(exc.failure.code))
+                raise
+            except asyncio.CancelledError:
+                mark_span_error(span, error_code="cancelled")
+                raise
+
+            set_span_attributes(span, {"assistant.memory.hit_count": len(memories)})
+            return memories
 
 
 class TurnContext:
@@ -194,6 +280,20 @@ class TurnContext:
         return count
 
     async def _compact(self, deadline: Deadline) -> bool:
+        with safe_span(_tracer(), "context.compact") as span:
+            try:
+                saved = await self._compact_inner(deadline, span)
+            except AssistantError as exc:
+                mark_span_error(span, error_code=_safe_context_error_code(exc.failure.code))
+                raise
+            except asyncio.CancelledError:
+                mark_span_error(span, error_code="cancelled")
+                raise
+
+            set_span_attributes(span, {"assistant.summary.saved": saved})
+            return saved
+
+    async def _compact_inner(self, deadline: Deadline, span: Span) -> bool:
         summary = self._snapshot.summary
         through = summary.through_seq if summary else 0
         groups = history_groups([item for item in self._snapshot.items if item.seq > through])
@@ -217,6 +317,7 @@ class TurnContext:
                 continue
 
             self._compactions += 1
+            set_span_attributes(span, {"assistant.context.compaction_attempt": self._compactions})
             try:
                 response = await self._gateway.complete(
                     messages=messages,
@@ -233,15 +334,18 @@ class TurnContext:
                 return False
 
             updated = Summary(prefix[-1].seq, text)
-            saved = await self._store.save_summary(
-                self._scope.owner_id,
-                self._scope.conversation_id,
-                updated,
-                expected_history_seq=self._snapshot.last_seq,
-                expected_summary_seq=through,
-            )
+            saved = await self._save_summary(updated, through=through)
             if not saved:
-                self._snapshot = await self._store.history(self._scope.owner_id, self._scope.conversation_id)
+                with safe_span(_tracer(), "context.history") as hist_span:
+                    reloaded = await self._store.history(self._scope.owner_id, self._scope.conversation_id)
+                    set_span_attributes(
+                        hist_span,
+                        {
+                            "assistant.history.item_count": len(reloaded.items),
+                            "assistant.history.has_summary": reloaded.summary is not None,
+                        },
+                    )
+                self._snapshot = reloaded
                 return False
 
             self._snapshot = HistorySnapshot(self._snapshot.last_seq, updated, self._snapshot.items)
@@ -249,8 +353,55 @@ class TurnContext:
 
         return False
 
+    async def _save_summary(self, updated: Summary, *, through: int) -> bool:
+        with safe_span(_tracer(), "context.save_summary") as save_span:
+            try:
+                saved = await self._store.save_summary(
+                    self._scope.owner_id,
+                    self._scope.conversation_id,
+                    updated,
+                    expected_history_seq=self._snapshot.last_seq,
+                    expected_summary_seq=through,
+                )
+            except AssistantError as exc:
+                mark_span_error(save_span, error_code=_safe_context_error_code(exc.failure.code))
+                raise
+            except asyncio.CancelledError:
+                mark_span_error(save_span, error_code="cancelled")
+                raise
+
+            set_span_attributes(save_span, {"assistant.summary.saved": saved})
+            return saved
+
     async def prepare(
         self, current: Sequence[Message], tools: Sequence[Object], *, deadline: Deadline
+    ) -> tuple[Object, ...]:
+        with safe_span(
+            _tracer(),
+            "context.prepare",
+            attributes={
+                "assistant.context.input_budget": self._limits.input_budget,
+                "assistant.tool.available_count": len(tools),
+            },
+        ) as span:
+            try:
+                return await self._prepare_inner(current, tools, deadline=deadline, span=span)
+            except AssistantError as exc:
+                set_span_attributes(
+                    span,
+                    {
+                        "assistant.context.memory_count": len(self._memories),
+                        "assistant.context.compactions": self._compactions,
+                    },
+                )
+                mark_span_error(span, error_code=_safe_context_error_code(exc.failure.code))
+                raise
+            except asyncio.CancelledError:
+                mark_span_error(span, error_code="cancelled")
+                raise
+
+    async def _prepare_inner(
+        self, current: Sequence[Message], tools: Sequence[Object], *, deadline: Deadline, span: Span
     ) -> tuple[Object, ...]:
         messages = self._messages(current)
         count = await self._count(messages, tools, deadline)
@@ -269,6 +420,17 @@ class TurnContext:
             messages = self._messages(current)
             count = await self._count(messages, tools, deadline)
         if count > self._limits.input_budget:
+            set_span_attributes(span, {"assistant.context.message_count": len(messages)})
             msg = "context_too_large"
             raise AssistantError(msg, "Required context cannot fit within the model window")
+
+        set_span_attributes(
+            span,
+            {
+                "assistant.context.message_count": len(messages),
+                "assistant.context.input_tokens_estimate": count,
+                "assistant.context.memory_count": len(self._memories),
+                "assistant.context.compactions": self._compactions,
+            },
+        )
         return messages

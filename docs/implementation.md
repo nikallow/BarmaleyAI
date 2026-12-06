@@ -20,6 +20,8 @@
 │   ├── __main__.py
 │   ├── bootstrap.py
 │   ├── config.py
+│   ├── log_context.py
+│   ├── tracing.py
 │   ├── domain/
 │   ├── application/
 │   ├── agent/
@@ -31,6 +33,7 @@
 │       ├── litellm/
 │       ├── docker/
 │       ├── telegram/
+│       ├── telemetry/
 │       └── local_lock.py
 └── tests/
     ├── unit/
@@ -66,7 +69,7 @@ infrastructure.telegram → channels.telegram.models, channels.telegram.ports
 
 </details>
 
-Границы проверяются тестом `tests/architecture/test_imports.py`. Импорты внутри пакета допустимы. Внешние клиенты остаются в infrastructure. Конкретные реализации не импортируются из Agent Core, Application Service и Tool System.
+Границы проверяются тестом `tests/architecture/test_imports.py`. Импорты внутри пакета допустимы. Внешние клиенты остаются в infrastructure. Конкретные реализации не импортируются из Agent Core, Application Service и Tool System. Для сквозной корреляции логов и трассировки прикладным пакетам, кроме `domain`, точечно разрешён импорт `assistant.log_context`, `assistant.tracing` и `opentelemetry.trace` API. Использование `opentelemetry.sdk` и `opentelemetry.exporter` ограничено `infrastructure/telemetry/`.
 
 ## Предметные типы
 
@@ -109,6 +112,8 @@ infrastructure.telegram → channels.telegram.models, channels.telegram.ports
 | `PostgresPool`, `PostgresStore` | Асинхронный пул, соединения с `DictRow` и транзакционная реализация всех store-контрактов |
 | `DockerContainerRuntime`, `DockerWorkspaceBackend`, `DockerMCPRuntime` | Изолированный запуск одноразовых Docker-контейнеров для workspace, shell и MCP stdio |
 | `UnavailableWorkspace`, `UnavailableExtensions` | Явно отключённые адаптеры. Не публикуют неработающие инструменты |
+| `LogContext`, `JsonFormatter`, `configure_logging` | Корреляция на `ContextVar`, фильтрация сторонних логгеров и настройка JSON Lines в `stderr` с `trace_id` и `span_id` |
+| `safe_span`, `TracingHandle`, `configure_tracing` | Безопасные границы spans без записи сырых исключений, `TracerProvider`, `BatchSpanProcessor` и ограниченный OTLP/HTTP shutdown |
 
 Scope, Deadline, Transcript и результаты операций передаются как данные. Сетевые клиенты и пул создаются один раз на время жизни процесса. Изолированный MCP-контейнер и файловый контейнер не переиспользуются между операциями.
 

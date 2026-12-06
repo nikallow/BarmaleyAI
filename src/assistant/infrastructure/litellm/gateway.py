@@ -1,13 +1,58 @@
 import asyncio
-from collections.abc import Sequence
+import logging
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from time import monotonic
+from typing import Literal
 
 import httpx
+from opentelemetry.trace import Span, Tracer
 
 from assistant.domain.errors import AssistantError, ProtocolError, UnavailableError
 from assistant.domain.json import Json, Object, object_value, parse_json
 from assistant.domain.memory import Embedding
 from assistant.domain.messages import AssistantMessage, ModelResponse, ToolCall, Usage
 from assistant.domain.time import Deadline
+from assistant.tracing import (
+    elapsed_ms,
+    get_tracer,
+    mark_span_error,
+    safe_span,
+    sanitize_code,
+    sanitize_model,
+    set_span_attributes,
+)
+
+_log = logging.getLogger(__name__)
+_gateway_request = ContextVar("litellm_request", default=False)
+_GATEWAY_ERROR_CODES = frozenset(
+    {
+        "budget_exceeded",
+        "deadline_exceeded",
+        "gateway_forbidden",
+        "gateway_rate_limit",
+        "gateway_rejected",
+        "gateway_unauthorized",
+        "gateway_unavailable",
+        "invalid_embedding",
+        "invalid_model_response",
+        "token_counter_unavailable",
+    }
+)
+_MAX_ERROR_BODY_BYTES = 64 * 1024
+
+
+def _tracer() -> Tracer:
+    return get_tracer("assistant.infrastructure.litellm.gateway")
+
+
+def _safe_gateway_error_code(raw: object) -> str:
+    return sanitize_code(raw, _GATEWAY_ERROR_CODES, fallback="gateway_error")
+
+
+def _log_filter(_record: logging.LogRecord) -> bool:
+    return not _gateway_request.get()
 
 
 def _object(value: Json) -> Object:
@@ -91,6 +136,14 @@ def parse_chat(data: Object) -> ModelResponse:
         raise ProtocolError(msg, "Invalid chat completion wire format") from exc
 
 
+def _parse_embedding(data: Object, space: str) -> Embedding:
+    try:
+        return _parse_embedding_payload(data, space)
+    except (KeyError, TypeError, ValueError) as exc:
+        msg = "invalid_embedding"
+        raise ProtocolError(msg, "Invalid embedding wire format") from exc
+
+
 def _parse_embedding_payload(data: Object, space: str) -> Embedding:
     entries = _list(data["data"])
     if len(entries) != 1:
@@ -112,13 +165,52 @@ def _parse_embedding_payload(data: Object, space: str) -> Embedding:
     return Embedding(space, tuple(values))
 
 
+def _is_confirmed_budget_exceeded(raw_body: bytes) -> bool:
+    try:
+        parsed = parse_json(raw_body.decode("utf-8"), max_bytes=_MAX_ERROR_BODY_BYTES)
+    except UnicodeDecodeError, ValueError:
+        return False
+
+    if not isinstance(parsed, dict):
+        return False
+
+    error = parsed.get("error")
+    if not isinstance(error, dict):
+        return False
+
+    return error.get("type") == "budget_exceeded" or error.get("code") == "budget_exceeded"
+
+
+async def _read_bounded_bytes(response: httpx.Response, *, max_bytes: int) -> bytearray | None:
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(body) + len(chunk) > max_bytes:
+            return None
+        body.extend(chunk)
+
+    return body
+
+
 async def _read_gateway_response(response: httpx.Response) -> bytearray:
-    if response.status_code in {401, 403, 400, 404, 422}:
+    if response.status_code == 401:
+        msg = "gateway_unauthorized"
+        raise AssistantError(msg, "LiteLLM rejected authentication")
+    if response.status_code == 403:
+        msg = "gateway_forbidden"
+        raise AssistantError(msg, "LiteLLM denied access")
+    if response.status_code in {400, 422, 429}:
+        error_body = await _read_bounded_bytes(response, max_bytes=_MAX_ERROR_BODY_BYTES)
+        if error_body is not None and _is_confirmed_budget_exceeded(bytes(error_body)):
+            msg = "budget_exceeded"
+            raise AssistantError(msg, "LiteLLM budget exceeded")
+        if response.status_code == 429:
+            msg = "gateway_rate_limit"
+            raise UnavailableError(msg, "LiteLLM rate limit reached")
         msg = "gateway_rejected"
         raise AssistantError(msg, "LiteLLM rejected the request")
-    if response.status_code == 429:
-        msg = "gateway_rate_limit"
-        raise UnavailableError(msg, "LiteLLM rate limit or budget rejection")
+    if response.status_code == 404:
+        msg = "gateway_rejected"
+        raise AssistantError(msg, "LiteLLM rejected the request")
     if response.status_code != 200:
         msg = "gateway_unavailable"
         raise UnavailableError(msg, "LiteLLM request failed")
@@ -135,6 +227,16 @@ async def _read_gateway_response(response: httpx.Response) -> bytearray:
 
 class LiteLLMGateway:
     def __init__(self, base_url: str, api_key: str, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        for logger_name in (
+            "httpx",
+            "httpcore",
+            "httpcore.connection",
+            "httpcore.http11",
+            "httpcore.http2",
+            "httpcore.proxy",
+        ):
+            logging.getLogger(logger_name).addFilter(_log_filter)
+
         root = base_url.rstrip("/").removesuffix("/v1")
         self._client = httpx.AsyncClient(
             base_url=root,
@@ -148,6 +250,7 @@ class LiteLLMGateway:
         await self._client.aclose()
 
     async def _post(self, path: str, data: Object, deadline: Deadline) -> Object:
+        context = _gateway_request.set(True)
         try:
             async with asyncio.timeout(deadline.require()), self._client.stream("POST", path, json=data) as response:
                 body = await _read_gateway_response(response)
@@ -158,6 +261,52 @@ class LiteLLMGateway:
         except (TypeError, ValueError) as exc:
             msg = "invalid_model_response"
             raise ProtocolError(msg, "Invalid gateway response") from exc
+        finally:
+            _gateway_request.reset(context)
+
+    @staticmethod
+    @contextmanager
+    def _observe_call(
+        operation: Literal["chat", "token_count", "embedding"],
+        model: str,
+    ) -> Generator[tuple[Span, float, str | None]]:
+        safe_model = sanitize_model(model)
+        started_at = monotonic()
+        start_extra: dict[str, object] = {"operation": operation}
+        if safe_model is not None:
+            start_extra["model"] = safe_model
+
+        with safe_span(
+            _tracer(),
+            f"gateway.{operation}",
+            attributes={"assistant.gateway.operation": operation, "assistant.gateway.model": safe_model},
+        ) as span:
+            _log.debug("model_request_started", extra=start_extra)
+            try:
+                yield span, started_at, safe_model
+            except AssistantError as exc:
+                code = _safe_gateway_error_code(exc.failure.code)
+                fail_extra: dict[str, object] = {
+                    "operation": operation,
+                    "status": "failed",
+                    "error_code": code,
+                    "duration_ms": elapsed_ms(started_at),
+                }
+                if safe_model is not None:
+                    fail_extra["model"] = safe_model
+
+                _log.warning("model_request_failed", extra=fail_extra)
+                set_span_attributes(span, {"assistant.gateway.status": "failed"})
+                mark_span_error(span, error_code=code)
+                raise
+            except asyncio.CancelledError:
+                set_span_attributes(span, {"assistant.gateway.status": "cancelled"})
+                mark_span_error(span, error_code="cancelled")
+                raise
+            except Exception:
+                set_span_attributes(span, {"assistant.gateway.status": "failed"})
+                mark_span_error(span, error_code="gateway_error")
+                raise
 
     async def complete(
         self,
@@ -168,11 +317,35 @@ class LiteLLMGateway:
         max_output: int,
         deadline: Deadline,
     ) -> ModelResponse:
-        data: Object = {"model": model, "messages": list(messages), "max_tokens": max_output, "stream": False}
-        if tools:
-            data["tools"] = list(tools)
+        with self._observe_call("chat", model) as (span, started_at, safe_model):
+            data: Object = {"model": model, "messages": list(messages), "max_tokens": max_output, "stream": False}
+            if tools:
+                data["tools"] = list(tools)
 
-        return parse_chat(await self._post("/v1/chat/completions", data, deadline.limit(90)))
+            response = parse_chat(await self._post("/v1/chat/completions", data, deadline.limit(90)))
+            set_span_attributes(
+                span,
+                {
+                    "assistant.gateway.status": "ok",
+                    "assistant.usage.input_tokens": response.usage.input_tokens,
+                    "assistant.usage.output_tokens": response.usage.output_tokens,
+                },
+            )
+
+            extra: dict[str, object] = {
+                "operation": "chat",
+                "status": "ok",
+                "duration_ms": elapsed_ms(started_at),
+            }
+            if safe_model is not None:
+                extra["model"] = safe_model
+            if response.usage.input_tokens is not None:
+                extra["input_tokens"] = response.usage.input_tokens
+            if response.usage.output_tokens is not None:
+                extra["output_tokens"] = response.usage.output_tokens
+            _log.info("model_request_finished", extra=extra)
+
+            return response
 
     async def count_tokens(
         self,
@@ -182,24 +355,41 @@ class LiteLLMGateway:
         model: str,
         deadline: Deadline,
     ) -> int:
-        data: Object = {"model": model, "messages": list(messages)}
-        if tools:
-            data["tools"] = list(tools)
+        with self._observe_call("token_count", model) as (span, started_at, safe_model):
+            data: Object = {"model": model, "messages": list(messages)}
+            if tools:
+                data["tools"] = list(tools)
 
-        result = await self._post("/utils/token_counter", data, deadline.limit(15))
+            result = await self._post("/utils/token_counter", data, deadline.limit(15))
+            count = result.get("total_tokens")
+            if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+                msg = "token_counter_unavailable"
+                raise ProtocolError(msg, "Invalid token count response")
 
-        count = result.get("total_tokens")
-        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
-            msg = "token_counter_unavailable"
-            raise ProtocolError(msg, "Invalid token count response")
-
-        return count
+            set_span_attributes(span, {"assistant.gateway.status": "ok", "assistant.gateway.token_count": count})
+            extra: dict[str, object] = {
+                "operation": "token_count",
+                "status": "ok",
+                "token_count": count,
+                "duration_ms": elapsed_ms(started_at),
+            }
+            if safe_model is not None:
+                extra["model"] = safe_model
+            _log.info("model_request_finished", extra=extra)
+            return count
 
     async def embed(self, *, text: str, model: str, space: str, deadline: Deadline) -> Embedding:
-        data = await self._post("/v1/embeddings", {"model": model, "input": [text]}, deadline.limit(15))
+        with self._observe_call("embedding", model) as (span, started_at, safe_model):
+            data = await self._post("/v1/embeddings", {"model": model, "input": [text]}, deadline.limit(15))
+            embedding = _parse_embedding(data, space)
 
-        try:
-            return _parse_embedding_payload(data, space)
-        except (KeyError, TypeError, ValueError) as exc:
-            msg = "invalid_embedding"
-            raise ProtocolError(msg, "Invalid embedding wire format") from exc
+            set_span_attributes(span, {"assistant.gateway.status": "ok"})
+            extra: dict[str, object] = {
+                "operation": "embedding",
+                "status": "ok",
+                "duration_ms": elapsed_ms(started_at),
+            }
+            if safe_model is not None:
+                extra["model"] = safe_model
+            _log.info("model_request_finished", extra=extra)
+            return embedding

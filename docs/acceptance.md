@@ -188,6 +188,23 @@ CM08–CM11 требуют доступной embedding-модели. При н�
 | Memory → новый запрос | Реальный embedding, область видимости, поиск |
 | Compaction | Сжатие в начале и внутри Turn, полная история |
 | Reminder → Telegram | Подтверждение, расписание, перезапуск, доставка |
-| Observability | JSON-логи, связанная трассировка Jaeger, usage и дашборд LiteLLM |
+| Observability | JSON-логи с `trace_id`/`span_id`, связанная трассировка OTLP в Jaeger, usage и дашборд LiteLLM |
+
+## Фактическое состояние проверок R07 и R11
+
+| Проверка | Окружение | Статус | Подтверждение или причина блокировки |
+| --- | --- | --- | --- |
+| MG01 — Реальный chat completion через Proxy | Реальный LiteLLM Proxy + upstream | `blocked` | Отсутствуют локальный `deploy/.env` и upstream chat credentials |
+| MG02 — Native tool calling и ответ без инструментов | `MockTransport` (`tests/unit/test_gateway.py`, `tests/integration/test_observability.py`) / реальный upstream | `blocked` | Wire format и цикл tool call проверены на `MockTransport`; реальный upstream не подключён |
+| MG03 — Отказ по исчерпанному бюджету virtual key | `MockTransport` (`tests/unit/test_gateway.py`) / реальный LiteLLM Proxy | `blocked` | Классификация подтверждённого `budget_exceeded` (400/422/429) и отсутствие повтора проверены на `MockTransport`; живая проверка на тестовом ключе LiteLLM заблокирована отсутствием upstream и тестового бюджета |
+| MG04 — Таймаут, сетевой сбой и 429 без повтора | `MockTransport` (`tests/unit/test_gateway.py`) | `passed` | Детерминированно подтверждены `gateway_unavailable`, `gateway_rate_limit` и ровно 1 HTTP-вызов без повтора |
+| MG05 — Отклонение некорректных tool calls, usage и vectors | Unit-тесты (`tests/unit/test_gateway.py`, `tests/unit/test_tracing.py`) | `passed` | Проверены ошибки протокола `invalid_model_response`, `token_counter_unavailable` и `invalid_embedding` |
+| MG06 — `/utils/token_counter` с application key | `MockTransport` / реальный LiteLLM Proxy | `blocked` | Клиент отправляет `model`, `messages` и `tools` на `/utils/token_counter`; живая проверка прав virtual key и tokenizer на LiteLLM v1.111.1 заблокирована отсутствием запущенного Proxy с upstream |
+| MG07 — Реальный embedding API | Реальный LiteLLM Proxy + embedding upstream | `blocked` | Подготовлена опциональная конфигурация `deploy/litellm/config.embeddings.example.yaml`; отсутствуют embedding upstream credentials |
+| MG08 — Статистика, spend logs и дашборд LiteLLM | Реальный LiteLLM Proxy + upstream | `blocked` | Включены `turn_off_message_logging: true` и `store_prompts_in_spend_logs: false`; живая проверка spend logs и Dashboard заблокирована отсутствием upstream credentials |
+| R11 — JSON-логи, корреляция `trace_id`/`span_id` и защита секретов | Unit + InMemorySpanExporter (`tests/unit/test_logging.py`, `tests/unit/test_tracing.py`) | `passed` | Подтверждены структура JSON Lines, фильтрация сторонних логгеров, изоляция секретов и согласованность статусов/кодов spans |
+| R11 — Реальный OTLP/HTTP protobuf export и изоляция от proxy | Production `create_otlp_exporter` + локальный OTLP HTTP-сервер (`tests/integration/test_observability.py`) | `passed` | Подтверждены реальный protobuf export, `trust_env=False`, игнорирование `HTTP_PROXY`/`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` и отсутствие утечки маркеров |
+| R11 — Реальный Jaeger 2.23.0 (Turn trace и Query API) | Контейнер `cr.jaegertracing.io/jaegertracing/jaeger:2.23.0` + production OTLP exporter (`MockTransport` вместо LLM) | `passed` | Подтверждены сервис `barmaley-ai`, 13 spans (`assistant.turn` + 12 дочерних с `parentSpanId`), совпадение `trace_id` с JSON-логом и отсутствие маркеров через `/api/v3/traces/{id}` |
+| R11 — Сквозной Turn + Effect с реальным LiteLLM и upstream | Полный Compose + реальный upstream | `blocked` | Отсутствуют upstream LLM credentials для сквозного прогона через живой LiteLLM Proxy |
 
 Приёмка не требует искусственных зависимостей между независимыми критериями. Отсутствие embedding API не мешает проверять историю и compaction. Нативный Windows runner не считается реализованным через один лишь PowerShell в Linux. Заглушки расширений не закрывают соответствующие критерии ТЗ.

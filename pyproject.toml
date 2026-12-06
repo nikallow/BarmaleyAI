@@ -7,11 +7,15 @@ requires-python = "==3.14.10"
 dependencies = [
     "httpx",
     "mcp>=2,<3",
+    "opentelemetry-api",
+    "opentelemetry-exporter-otlp-proto-http",
+    "opentelemetry-sdk",
     "pgvector",
     "pydantic>=2,<3",
     "pyyaml>=6,<7",
     "psycopg[binary]",
     "psycopg-pool",
+    "requests",
 ]
 
 [project.scripts]
@@ -36,6 +40,12 @@ required-version = "==0.13.13"
 python-preference = "only-managed"
 prerelease = "disallow"
 preview-features = ["check-command", "audit-command", "lockfile-format-check"]
+
+# opentelemetry-sdk and opentelemetry-exporter-otlp-proto-http require these 0.xxbY packages.
+[tool.uv.prerelease-package]
+opentelemetry-semantic-conventions = "allow"
+opentelemetry-exporter-otlp-common = "allow"
+opentelemetry-exporter-http-transport = "allow"
 
 [tool.ruff]
 required-version = "==0.17.6"

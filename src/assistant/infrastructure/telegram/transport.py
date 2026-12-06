@@ -4,6 +4,7 @@ from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 
 import httpx
+from opentelemetry.trace import Tracer
 
 from assistant.channels.telegram.models import TelegramReply, TelegramUpdate
 from assistant.channels.telegram.ports import TelegramResponseTooLargeError, TelegramUnavailableError
@@ -18,10 +19,25 @@ from assistant.infrastructure.telegram.parsing import (
     parse_envelope,
     parse_updates,
 )
+from assistant.tracing import get_tracer, mark_span_error, safe_span, sanitize_code, set_span_attributes
 
 _RESPONSE_BYTES = 1024 * 1024
 _MAX_POLL_RETRY_AFTER = 86400
 _telegram_request = ContextVar("telegram_request", default=False)
+_TELEGRAM_SEND_ERROR_CODES = frozenset(
+    {
+        "delivery_unknown",
+        "recipient_changed",
+        "telegram_invalid_callback_data",
+        "telegram_invalid_message_length",
+        "telegram_rate_limit",
+        "telegram_rejected",
+    }
+)
+
+
+def _tracer() -> Tracer:
+    return get_tracer("assistant.infrastructure.telegram.transport")
 
 
 def _log_filter(_record: logging.LogRecord) -> bool:
@@ -35,7 +51,14 @@ def _timeout_error() -> TelegramUnavailableError:
 class TelegramTransport:
     def __init__(self, token: str, chat_id: int, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
         # HTTPX logs the URL and HTTP Core traces exceptions and headers for this HTTP/1.1 client.
-        for logger in ("httpx", "httpcore.connection", "httpcore.http11"):
+        for logger in (
+            "httpx",
+            "httpcore",
+            "httpcore.connection",
+            "httpcore.http11",
+            "httpcore.http2",
+            "httpcore.proxy",
+        ):
             logging.getLogger(logger).addFilter(_log_filter)
 
         self._chat_id = chat_id
@@ -93,6 +116,21 @@ class TelegramTransport:
         return await self.send_reply(TelegramReply(delivery.text, delivery.buttons), deadline=deadline)
 
     async def send_reply(self, reply: TelegramReply, *, deadline: Deadline) -> SendResult:
+        with safe_span(_tracer(), "telegram.send_message") as span:
+            try:
+                result = await self._send_reply_inner(reply, deadline=deadline)
+            except asyncio.CancelledError:
+                mark_span_error(span, error_code="cancelled")
+                raise
+
+            set_span_attributes(span, {"assistant.telegram.send_status": result.status})
+            if result.status != "sent":
+                code = sanitize_code(result.error_code, _TELEGRAM_SEND_ERROR_CODES, fallback="telegram_error")
+                mark_span_error(span, error_code=code)
+
+            return result
+
+    async def _send_reply_inner(self, reply: TelegramReply, *, deadline: Deadline) -> SendResult:
         if not 1 <= len(reply.text) <= TELEGRAM_TEXT_LIMIT:
             return SendResult("rejected_permanent", error_code="telegram_invalid_message_length")
 

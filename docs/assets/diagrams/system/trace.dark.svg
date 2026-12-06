@@ -1,38 +1,53 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="540" viewBox="0 0 920 540" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="620" viewBox="0 0 920 620" role="img" aria-labelledby="title desc">
   <title id="title">Трассировка Turn</title>
-  <desc id="desc">Пример вложенности spans. Повторные context.prepare и gateway.chat создают новые spans в том же trace.</desc>
+  <desc id="desc">Пример вложенности spans. Повторные agent.step, context.prepare и gateway.chat создают новые spans в том же trace.</desc>
   <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0 L7 4 L0 8 Z" fill="#8b949e"/></marker></defs>
   <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
     <path d="M 460 70 L 460 84 L 170 84 L 170 100" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
-    <path d="M 460 70 L 460 84 L 465 84 L 465 100" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
-    <path d="M 460 70 L 460 84 L 765 84 L 765 100" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
-    <path d="M 170 146 L 170 158 L 175 158 L 175 170" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
-    <path d="M 175 216 L 175 228 L 185 228 L 185 240" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
-    <path d="M 765 146 L 765 170" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
-    <path d="M 900 123 L 910 123 L 910 263 L 880 263" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
-    <path d="M 900 123 L 915 123 L 915 333 L 880 333" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
-    <path d="M 20 44 L 8 44 L 8 448 L 330 448" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 460 70 L 460 84 L 615 84 L 615 100" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 20 44 L 8 44 L 8 548 L 330 548" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 170 146 L 170 170" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 170 146 L 285 146 L 285 263 L 270 263" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 170 286 L 170 310" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 615 146 L 615 158 L 465 158 L 465 170" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 615 146 L 615 170" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 615 146 L 615 158 L 785 158 L 785 170" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 465 216 L 465 240" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 785 216 L 785 240" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 785 286 L 785 310" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 885 263 L 905 263 L 905 403 L 885 403" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M 885 263 L 912 263 L 912 473 L 885 473" stroke="#8b949e" stroke-width="1.5" fill="none" stroke-linejoin="round" marker-end="url(#arrow)"/>
     <rect x="20" y="18" width="880" height="52" rx="8" fill="#153638" stroke="#2dd4bf" stroke-width="1.4"/>
-    <text x="460" y="42" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">task.execute</text>
-    <text x="460" y="61" font-size="12.5" font-weight="400" text-anchor="middle" fill="#9ba7b5">Trace ID / Task ID</text>
+    <text x="460" y="42" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">assistant.turn</text>
+    <text x="460" y="61" font-size="12.5" font-weight="400" text-anchor="middle" fill="#9ba7b5">Trace ID / assistant.task.id</text>
     <rect x="40" y="100" width="260" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
-    <text x="170" y="128.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">context.prepare</text>
-    <rect x="60" y="170" width="230" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
-    <text x="175" y="198.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">memory.search</text>
-    <rect x="80" y="240" width="210" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
-    <text x="185" y="268.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">gateway.embedding</text>
-    <rect x="330" y="100" width="270" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
-    <text x="465" y="128.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">gateway.chat</text>
-    <rect x="630" y="100" width="270" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
-    <text x="765" y="128.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">tool.invoke.file_read</text>
-    <rect x="650" y="170" width="230" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
-    <text x="765" y="198.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">docker.create</text>
-    <rect x="650" y="240" width="230" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
-    <text x="765" y="268.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">docker.execute</text>
-    <rect x="650" y="310" width="230" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
-    <text x="765" y="338.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">docker.cleanup</text>
-    <rect x="330" y="420" width="270" height="56" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
-    <text x="465" y="446" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">persistence.finish</text>
-    <text x="465" y="465" font-size="12.5" font-weight="400" text-anchor="middle" fill="#9ba7b5">Итог / история</text>
+    <text x="170" y="128.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">context.begin</text>
+    <rect x="60" y="170" width="210" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="165" y="198.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">context.history</text>
+    <rect x="60" y="240" width="210" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="165" y="268.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">context.memory_search</text>
+    <rect x="60" y="310" width="210" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="165" y="338.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">gateway.embedding</text>
+    <rect x="330" y="100" width="570" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="615" y="128.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">agent.step</text>
+    <rect x="350" y="170" width="200" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="450" y="198.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">context.prepare</text>
+    <rect x="350" y="240" width="200" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="450" y="268.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">gateway.token_count</text>
+    <rect x="565" y="170" width="130" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="630" y="198.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">gateway.chat</text>
+    <rect x="710" y="170" width="175" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="797.5" y="198.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">tool.invoke</text>
+    <rect x="710" y="240" width="175" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="797.5" y="268.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">docker.workspace</text>
+    <rect x="710" y="310" width="175" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="797.5" y="338.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">docker.create</text>
+    <rect x="710" y="380" width="175" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="797.5" y="408.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">docker.start</text>
+    <rect x="710" y="450" width="175" height="46" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="797.5" y="478.5" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">docker.cleanup</text>
+    <rect x="330" y="520" width="270" height="56" rx="8" fill="#1d2530" stroke="#8b949e" stroke-width="1.4"/>
+    <text x="465" y="546" font-size="16" font-weight="600" text-anchor="middle" fill="#e6edf3">task.finish</text>
+    <text x="465" y="565" font-size="12.5" font-weight="400" text-anchor="middle" fill="#9ba7b5">Итог и история</text>
   </g>
 </svg>

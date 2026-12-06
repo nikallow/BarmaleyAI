@@ -79,6 +79,15 @@ def normalize_object_schema(value: object) -> Obj:
         msg = "MCP tool schema must describe a JSON object"
         raise ValueError(msg)
 
+    if "$schema" in schema:
+        dialect = schema.pop("$schema")
+        if dialect not in {
+            "https://json-schema.org/draft/2020-12/schema",
+            "http://json-schema.org/draft-07/schema#",
+        }:
+            msg = "MCP schema uses an unsupported dialect"
+            raise ValueError(msg)
+
     normalized = _normalize_schema(schema, 0)
     encoded = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     if len(encoded) > _MAX_SCHEMA_BYTES:

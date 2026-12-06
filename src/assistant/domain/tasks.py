@@ -34,6 +34,7 @@ class TaskView:
     cancel_requested: bool
     final_text: str | None
     error_code: str | None
+    known_effects: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,3 +131,12 @@ def reconcile_status(*, proposed: TerminalStatus, cancel_requested: bool, unreso
         return "cancelled"
 
     return proposed
+
+
+def format_known_effect_summary(tool_name: str, status: Literal["succeeded", "failed"], result: Object) -> str:
+    for key in ("path", "id", "code"):
+        value = result.get(key)
+        if isinstance(value, str) and value:
+            return f"{tool_name} ({value}): {status}"
+
+    return f"{tool_name}: {status}"

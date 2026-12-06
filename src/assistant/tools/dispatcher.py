@@ -11,6 +11,7 @@ from assistant.domain.time import Deadline
 from assistant.domain.tools import (
     ApprovedResult,
     KnownEffectStatus,
+    OperationCancelledError,
     OperationResult,
     ToolResult,
     ToolStatus,
@@ -171,6 +172,59 @@ class ToolDispatcher:
 
         return _result(call_id, await self._extensions.invoke_mcp(scope, name, args, deadline=deadline))
 
+    @staticmethod
+    def _ensure_observed_match(
+        observed: tuple[KnownEffectStatus, str] | None,
+        status: KnownEffectStatus,
+        result_data: Object,
+    ) -> None:
+        if observed is not None and observed != (status, encode_json(result_data)):
+            msg = "effect_outcome_conflict"
+            raise FatalExecutionError(msg, "Returned effect outcome differs from observed outcome")
+
+    async def _execute_file_replace(
+        self, scope: Scope, proposal: Proposal, arguments: Object, *, deadline: Deadline
+    ) -> OperationResult:
+        if not self._workspace.available:
+            msg = "workspace_unavailable"
+            raise FatalExecutionError(msg, "Docker workspace is unavailable")
+
+        intent = await self._journal.record_intent(scope, tool_name=proposal.tool_name, invocation_key=str(proposal.id))
+        if not intent.created:
+            msg = "effect_already_recorded"
+            raise FatalExecutionError(msg, "Existing intent cannot be executed again")
+
+        observed: tuple[KnownEffectStatus, str] | None = None
+
+        async def observe(status: KnownEffectStatus, result_data: Object) -> None:
+            nonlocal observed
+            if observed is not None:
+                self._ensure_observed_match(observed, status, result_data)
+                return
+
+            await self._journal.record_outcome(intent.id, status, result_data)
+            observed = (status, encode_json(result_data))
+
+        try:
+            result = await self._workspace.execute(
+                scope, WorkspaceRequest("file_replace", arguments), deadline=deadline, observe=observe
+            )
+        except OperationCancelledError as exc:
+            if exc.result.effect is not None:
+                self._ensure_observed_match(observed, exc.result.effect.status, exc.result.effect.result)
+            raise
+
+        if result.effect is None:
+            msg = "invalid_backend_result"
+            raise FatalExecutionError(msg, "File replacement did not report an effect outcome")
+
+        if observed is None:
+            await observe(result.effect.status, result.effect.result)
+        else:
+            self._ensure_observed_match(observed, result.effect.status, result.effect.result)
+
+        return result
+
     async def execute_approved(self, scope: Scope, proposal: Proposal, *, deadline: Deadline) -> ApprovedResult:
         definition = self._definitions.get(proposal.tool_name)
         same_scope = (
@@ -189,29 +243,7 @@ class ToolDispatcher:
 
         arguments = definition.validate(encode_json(proposal.arguments))
         if proposal.tool_name == "file_replace":
-            if not self._workspace.available:
-                msg = "workspace_unavailable"
-                raise FatalExecutionError(msg, "Docker workspace is unavailable")
-
-            intent = await self._journal.record_intent(
-                scope, tool_name=proposal.tool_name, invocation_key=str(proposal.id)
-            )
-            if not intent.created:
-                msg = "effect_already_recorded"
-                raise FatalExecutionError(msg, "Existing intent cannot be executed again")
-
-            async def observe(status: KnownEffectStatus, result: Object) -> None:
-                await self._journal.record_outcome(intent.id, status, result)
-
-            result = await self._workspace.execute(
-                scope, WorkspaceRequest("file_replace", arguments), deadline=deadline, observe=observe
-            )
-
-            if result.effect is None:
-                msg = "invalid_backend_result"
-                raise FatalExecutionError(msg, "File replacement did not report an effect outcome")
-
-            await observe(result.effect.status, result.effect.result)
+            result = await self._execute_file_replace(scope, proposal, arguments, deadline=deadline)
         elif proposal.tool_name in {"create_reminder", "cancel_reminder"}:
             result = await self._reminders.apply(scope, proposal)
         else:

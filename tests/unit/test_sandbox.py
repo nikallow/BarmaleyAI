@@ -5,11 +5,13 @@ from uuid import uuid4
 
 import pytest
 
-from assistant.domain.errors import UnavailableError
+from assistant.domain.errors import PersistenceError, UnavailableError
 from assistant.domain.identity import Authorization, Scope
+from assistant.domain.json import Object
 from assistant.domain.time import Deadline
-from assistant.domain.tools import WorkspaceRequest
+from assistant.domain.tools import EffectObservation, KnownEffectStatus, WorkspaceRequest
 from assistant.infrastructure.docker.runtime import (
+    CleanupResult,
     ContainerLimits,
     ContainerProfile,
     DockerContainerRuntime,
@@ -19,7 +21,12 @@ from assistant.infrastructure.docker.runtime import (
     validate_local_docker_env,
     validate_workspace_path,
 )
-from assistant.infrastructure.docker.workspace import DockerWorkspaceBackend, _ExecutionReport, _interpret_execution
+from assistant.infrastructure.docker.workspace import (
+    DockerWorkspaceBackend,
+    _ExecutionReport,
+    _interpret_execution,
+    _observe_effect,
+)
 
 _IMAGE_SHA = "sha256:" + "a" * 64
 
@@ -652,3 +659,261 @@ def test_state_inspect_respects_operation_deadline(tmp_path: Path) -> None:
 
     assert any("inspect" in argv for argv in calls)
     assert any("rm" in argv for argv in calls)
+
+
+def test_observe_effect_error_races() -> None:
+    effect = EffectObservation("succeeded", {"path": "notes.txt", "version": "sha256:" + "b" * 64})
+
+    async def _error_without_cancel() -> None:
+        async def fail_observe(status: KnownEffectStatus, result: Object) -> None:
+            _ = (status, result)
+            await asyncio.sleep(0)
+            msg = "store_unavailable"
+            raise PersistenceError(msg, "db down")
+
+        with pytest.raises(PersistenceError, match="db down"):
+            await _observe_effect(fail_observe, effect)
+
+    async def _error_simultaneous_with_cancel() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fail_observe(status: KnownEffectStatus, result: Object) -> None:
+            _ = (status, result)
+            started.set()
+            await release.wait()
+            msg = "store_unavailable"
+            raise PersistenceError(msg, "db failed during cancel")
+
+        caller = asyncio.create_task(_observe_effect(fail_observe, effect))
+        await started.wait()
+
+        release.set()
+        caller.cancel()
+
+        with pytest.raises(PersistenceError, match="db failed during cancel"):
+            await caller
+
+    asyncio.run(_error_without_cancel())
+    asyncio.run(_error_simultaneous_with_cancel())
+
+
+def test_observe_effect_cancel_and_child_cancel() -> None:
+    effect = EffectObservation("succeeded", {"path": "notes.txt", "version": "sha256:" + "b" * 64})
+
+    async def _success_simultaneous_with_repeated_cancel() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        recorded = False
+
+        async def ok_observe(status: KnownEffectStatus, result: Object) -> None:
+            nonlocal recorded
+            _ = (status, result)
+            started.set()
+            await release.wait()
+            recorded = True
+
+        caller = asyncio.create_task(_observe_effect(ok_observe, effect))
+        await started.wait()
+
+        caller.cancel()
+        await asyncio.sleep(0)
+        caller.cancel()
+        release.set()
+
+        cancelled = await caller
+
+        assert recorded is True
+        assert cancelled is True
+
+    async def _child_task_cancelled() -> None:
+        started = asyncio.Event()
+        child_holder: list[asyncio.Task[object]] = []
+
+        async def cancel_self(status: KnownEffectStatus, result: Object) -> None:
+            _ = (status, result)
+            current = asyncio.current_task()
+            assert current is not None
+            child_holder.append(current)
+            started.set()
+            await asyncio.sleep(10)
+
+        caller = asyncio.create_task(_observe_effect(cancel_self, effect))
+        await started.wait()
+        child_holder[0].cancel()
+
+        with pytest.raises(PersistenceError, match="cancelled before confirmation"):
+            await caller
+
+    asyncio.run(_success_simultaneous_with_repeated_cancel())
+    asyncio.run(_child_task_cancelled())
+
+
+def test_execute_preserves_persistence_error_on_cleanup_cancel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    ok_stdout = json.dumps(
+        {
+            "path": "notes.txt",
+            "previous_version": "sha256:" + "a" * 64,
+            "version": "sha256:" + "b" * 64,
+            "replacements": 1,
+        }
+    )
+    replace_req = WorkspaceRequest(
+        "file_replace",
+        {
+            "path": "notes.txt",
+            "expected_version": "sha256:" + "a" * 64,
+            "old_text": "old",
+            "new_text": "new",
+            "replace_all": False,
+        },
+    )
+    fake_rm_fail, _ = _write_fake_docker(
+        tmp_path,
+        {"stdout": ok_stdout, "rm_fail": True},
+        name="docker_obs_err_cleanup_cancel",
+    )
+    limits = ContainerLimits(operation_timeout=5.0, cleanup_timeout=0.3)
+    backend_err = DockerWorkspaceBackend({"ws-1": ws}, docker_bin=str(fake_rm_fail), limits=limits)
+
+    async def _run_err_during_cleanup() -> None:
+        await backend_err.verify_ready(deadline=Deadline.after(5))
+        cleanup_started = asyncio.Event()
+        cleanup_release = asyncio.Event()
+
+        async def _signaling_cleanup(*args: object, **kwargs: object) -> CleanupResult:
+            cleanup_started.set()
+            await cleanup_release.wait()
+            _ = (args, kwargs)
+            return CleanupResult(confirmed=False, reason="rm failed")
+
+        async def failing_observe(status: KnownEffectStatus, result: Object) -> None:
+            _ = (status, result)
+            await asyncio.sleep(0)
+            msg = "store_unavailable"
+            raise PersistenceError(msg, "observer db error")
+
+        with monkeypatch.context() as patch:
+            patch.setattr("assistant.infrastructure.docker.workspace.cleanup_docker_container", _signaling_cleanup)
+            exec_task = asyncio.create_task(
+                backend_err.execute(_make_scope(), replace_req, deadline=Deadline.after(5), observe=failing_observe)
+            )
+            await cleanup_started.wait()
+            exec_task.cancel()
+            cleanup_release.set()
+
+            with pytest.raises(PersistenceError, match="observer db error"):
+                await exec_task
+
+        assert backend_err.runtime.is_blocked is True
+
+    asyncio.run(_run_err_during_cleanup())
+
+
+def test_execute_preserves_deferred_cancel_after_successful_observer(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    ok_stdout = json.dumps(
+        {
+            "path": "notes.txt",
+            "previous_version": "sha256:" + "a" * 64,
+            "version": "sha256:" + "b" * 64,
+            "replacements": 1,
+        }
+    )
+    replace_req = WorkspaceRequest(
+        "file_replace",
+        {
+            "path": "notes.txt",
+            "expected_version": "sha256:" + "a" * 64,
+            "old_text": "old",
+            "new_text": "new",
+            "replace_all": False,
+        },
+    )
+    limits = ContainerLimits(operation_timeout=5.0, cleanup_timeout=0.3)
+    fake_ok, ok_log = _write_fake_docker(tmp_path, {"stdout": ok_stdout}, name="docker_obs_ok_cancel")
+    backend_ok = DockerWorkspaceBackend({"ws-1": ws}, docker_bin=str(fake_ok), limits=limits)
+
+    async def _run_ok_with_cancel() -> None:
+        await backend_ok.verify_ready(deadline=Deadline.after(5))
+        obs_started = asyncio.Event()
+        obs_release = asyncio.Event()
+        observed: list[KnownEffectStatus] = []
+
+        async def ok_observe(status: KnownEffectStatus, result: Object) -> None:
+            _ = result
+            obs_started.set()
+            await obs_release.wait()
+            observed.append(status)
+
+        exec_task = asyncio.create_task(
+            backend_ok.execute(_make_scope(), replace_req, deadline=Deadline.after(5), observe=ok_observe)
+        )
+        await obs_started.wait()
+        exec_task.cancel()
+        obs_release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await exec_task
+
+        assert observed == ["succeeded"]
+        assert backend_ok.runtime.is_blocked is False
+
+    asyncio.run(_run_ok_with_cancel())
+    calls = [json.loads(line)["argv"] for line in ok_log.read_text(encoding="utf-8").splitlines()]
+
+    assert any("rm" in argv for argv in calls)
+
+
+def test_execute_preserves_observer_persistence_error_when_cleanup_raises_and_marks_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    ok_stdout = json.dumps(
+        {
+            "path": "notes.txt",
+            "previous_version": "sha256:" + "a" * 64,
+            "version": "sha256:" + "b" * 64,
+            "replacements": 1,
+        }
+    )
+    replace_req = WorkspaceRequest(
+        "file_replace",
+        {
+            "path": "notes.txt",
+            "expected_version": "sha256:" + "a" * 64,
+            "old_text": "old",
+            "new_text": "new",
+            "replace_all": False,
+        },
+    )
+    fake_ok, _ = _write_fake_docker(tmp_path, {"stdout": ok_stdout}, name="docker_cleanup_exc")
+    backend = DockerWorkspaceBackend({"ws-1": ws}, docker_bin=str(fake_ok))
+
+    async def _exploding_cleanup(*args: object, **kwargs: object) -> CleanupResult:
+        _ = (args, kwargs)
+        await asyncio.sleep(0)
+        msg = "docker daemon crashed during cleanup"
+        raise RuntimeError(msg)
+
+    async def _failing_observe(status: KnownEffectStatus, result: Object) -> None:
+        _ = (status, result)
+        await asyncio.sleep(0)
+        msg = "store_unavailable"
+        raise PersistenceError(msg, "observer db error")
+
+    async def _run() -> None:
+        await backend.verify_ready(deadline=Deadline.after(5))
+
+        with monkeypatch.context() as patch:
+            patch.setattr("assistant.infrastructure.docker.workspace.cleanup_docker_container", _exploding_cleanup)
+            with pytest.raises(PersistenceError, match="observer db error"):
+                await backend.execute(_make_scope(), replace_req, deadline=Deadline.after(5), observe=_failing_observe)
+
+        assert backend.runtime.is_blocked is True
+
+    asyncio.run(_run())

@@ -260,8 +260,8 @@ class DockerMCPRuntime:
             raise MCPUnavailableError(self._blocked_reason or "MCP runtime is blocked pending operator cleanup.")
         if self._approved_profile is None or self._docker_host is None:
             raise MCPUnavailableError("MCP runtime is not initialized; call verify_ready() first.")
-        if profile.id != self._approved_profile.id or profile.image != self._approved_profile.image:
-            raise MCPUnavailableError("ServerProfile does not match the startup-approved MCP image and server ID.")
+        if profile != self._approved_profile:
+            raise MCPUnavailableError("ServerProfile does not match the startup-approved MCP profile.")
 
         if not isfinite(deadline):
             raise ValueError("deadline must be finite.")

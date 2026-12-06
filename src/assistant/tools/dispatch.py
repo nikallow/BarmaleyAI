@@ -1,6 +1,8 @@
-import json
-from typing import Any, Literal, NoReturn
+import logging
+from typing import Literal
 
+from ..mcp_adapter import MCPAdapter, MCPProtocolError, MCPTimeoutError, RemoteTool
+from ..mcp_runtime import MCPCleanupError, MCPRuntimeError, MCPUnavailableError, ServerProfile
 from ..ports import Dispatcher, SandboxRunner
 from ..types import (
     Json,
@@ -12,12 +14,13 @@ from ..types import (
     ToolResult,
 )
 from .policy import PolicyDecision, ToolPolicy, ToolSpec
+from .validation import parse_json_object
 
-_MAX_ARGUMENT_BYTES = 16 * 1024
 _MAX_TEXT_LENGTH = 4096
 _MAX_PATH_LENGTH = 1024
 _MAX_TREE_DEPTH = 8
 _READ_GRANT = "workspace.read"
+_log = logging.getLogger(__name__)
 
 
 def _parameters(properties: Obj, required: tuple[str, ...]) -> Obj:
@@ -88,10 +91,37 @@ class ToolDispatcher(Dispatcher):
     def __init__(self, runner: SandboxRunner, policy: ToolPolicy | None = None) -> None:
         self._runner = runner
         self._policy = policy or ToolPolicy()
+        self._mcp_tools: dict[str, tuple[MCPAdapter, RemoteTool]] = {}
+
+    async def register_mcp_server(
+        self,
+        adapter: MCPAdapter,
+        profile: ServerProfile,
+        *,
+        deadline: float,
+    ) -> list[RemoteTool]:
+        try:
+            discovered = await adapter.discover(profile, deadline=deadline)
+        except MCPCleanupError:
+            raise
+        except MCPRuntimeError as exc:
+            _log.warning("MCP discovery failed for profile %s; MCP tools are disabled: %s", profile.id, exc)
+            return []
+        if not all(isinstance(tool, RemoteTool) for tool in discovered):
+            raise MCPUnavailableError("MCP adapter returned an invalid tool specification.")
+        remote_tools = [tool for tool in discovered if isinstance(tool, RemoteTool)]
+        names = [tool.name for tool in remote_tools]
+        if any(name in _TOOL_SPECS or name in self._mcp_tools for name in names):
+            raise ValueError("MCP tool name conflicts with an existing tool.")
+        if len(names) != len(set(names)):
+            raise ValueError("MCP server returned duplicate public tool names.")
+        self._mcp_tools.update({tool.name: (adapter, tool) for tool in remote_tools})
+        return remote_tools
 
     def schemas(self, scope: Scope) -> list[Obj]:
         schemas: list[Obj] = []
-        for spec in _TOOL_SPECS.values():
+        specs = [*_TOOL_SPECS.values(), *(tool for _, tool in self._mcp_tools.values())]
+        for spec in specs:
             if not self._policy.decide(scope, spec, {}).allowed:
                 continue
             function: Obj = {
@@ -103,6 +133,49 @@ class ToolDispatcher(Dispatcher):
         return schemas
 
     async def invoke(self, scope: Scope, call: ToolCall, *, deadline: float) -> ToolResult:
+        remote = self._mcp_tools.get(call.name)
+        if remote is not None:
+            adapter, remote_spec = remote
+            decision = self._policy.decide(scope, remote_spec, {})
+            if not decision.allowed:
+                return _decision_result(call.id, decision)
+            try:
+                args = _parse_arguments(call.arguments)
+            except ValueError as exc:
+                return _mcp_error(call.id, "invalid_args", str(exc), status="invalid_args")
+            decision = self._policy.decide(scope, remote_spec, args)
+            if not decision.allowed:
+                return _decision_result(call.id, decision)
+            try:
+                payload = await adapter.call(remote_spec, args, deadline=deadline)
+            except ValueError as exc:
+                return _mcp_error(call.id, "invalid_args", str(exc), status="invalid_args")
+            except MCPTimeoutError as exc:
+                return _mcp_error(call.id, "timeout", str(exc), status="limit")
+            except MCPProtocolError as exc:
+                return _mcp_error(call.id, "mcp_protocol_error", str(exc), status="failed")
+            except MCPCleanupError as exc:
+                return _mcp_error(call.id, "mcp_cleanup_error", str(exc), status="failed")
+            except MCPUnavailableError as exc:
+                return _mcp_error(call.id, "mcp_unavailable", str(exc), status="failed")
+
+            content: Obj = {"content": payload.content}
+            if payload.structured_content is not None:
+                content["structured_content"] = payload.structured_content
+            if payload.is_error:
+                content = {
+                    "code": "mcp_tool_error",
+                    "message": "The MCP tool reported an error.",
+                    "content": payload.content,
+                }
+                if payload.structured_content is not None:
+                    content["structured_content"] = payload.structured_content
+            return ToolResult(
+                call_id=call.id,
+                status="failed" if payload.is_error else "ok",
+                content=content,
+            )
+
         spec = _TOOL_SPECS.get(call.name)
         if spec is None:
             return _tool_error(call.id, "unknown_tool", "The requested tool is not registered.")
@@ -132,40 +205,7 @@ class ToolDispatcher(Dispatcher):
 
 
 def _parse_arguments(raw: str) -> Obj:
-    if len(raw.encode("utf-8")) > _MAX_ARGUMENT_BYTES:
-        raise ValueError("tool arguments exceed the byte limit")
-
-    try:
-        decoded: object = json.loads(
-            raw,
-            object_pairs_hook=_unique_object,
-            parse_constant=_reject_non_finite,
-        )
-    except (ValueError, RecursionError) as exc:
-        raise ValueError(f"tool arguments are not valid JSON: {exc}") from exc
-
-    if not isinstance(decoded, dict):
-        raise ValueError("tool arguments must be a JSON object")
-
-    args: Obj = {}
-    for key, value in decoded.items():
-        if not isinstance(key, str):
-            raise ValueError("tool argument keys must be strings")
-        args[key] = value
-    return args
-
-
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate argument key: {key}")
-        result[key] = value
-    return result
-
-
-def _reject_non_finite(value: str) -> NoReturn:
-    raise ValueError(f"non-finite JSON number is not allowed: {value}")
+    return parse_json_object(raw)
 
 
 def _operation_for(spec: ToolSpec, args: Obj) -> RunSpec | None:
@@ -265,6 +305,16 @@ def _tool_error(
         status=status,
         content={"error_code": error_code, "message": message},
     )
+
+
+def _mcp_error(
+    call_id: str,
+    code: str,
+    message: str,
+    *,
+    status: Literal["invalid_args", "failed", "limit"] = "failed",
+) -> ToolResult:
+    return ToolResult(call_id=call_id, status=status, content={"code": code, "message": message})
 
 
 def _result_from_runner(scope: Scope, call_id: str, result: RunResult) -> ToolResult:

@@ -3,7 +3,7 @@ import asyncio
 import logging
 import os
 import signal
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from json import dumps
 from time import monotonic
@@ -15,7 +15,8 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg_pool import PoolTimeout
 
 from .channels.cli import CLI
-from .ports import RunEffect, RunTurn, WorkerGuardError
+from .executors import ExecutorBundle, ExecutorConfigurationError, build_production_executors
+from .ports import WorkerGuardError
 from .runtime import RuntimeSettings, WorkspaceBinding
 from .service import AgentService
 from .store import PostgresStore
@@ -24,9 +25,8 @@ from .worker import Worker, WorkerError
 
 _log = logging.getLogger("assistant.main")
 
-type BuildExecutors = Callable[[PostgresStore, RuntimeSettings], tuple[RunTurn, RunEffect | None]]
-# Part A supplies this factory when its executors are integrated.
-_PRODUCTION_EXECUTORS: BuildExecutors | None = None
+type BuildExecutors = Callable[[PostgresStore, RuntimeSettings, str], Awaitable[ExecutorBundle]]
+_PRODUCTION_EXECUTORS: BuildExecutors = build_production_executors
 
 
 class ConfigurationError(ValueError):
@@ -112,22 +112,47 @@ class _DaemonWatchdog:
 
 
 async def _serve(
-    store: PostgresStore, worker: Worker, stop: asyncio.Event, watchdog: _DaemonWatchdog, grace: float
+    store: PostgresStore,
+    settings: RuntimeSettings,
+    workspace_id: str,
+    build_executors: BuildExecutors,
+    stop: asyncio.Event,
+    watchdog: _DaemonWatchdog,
+    grace: float,
 ) -> None:
+    executors: ExecutorBundle | None = None
     try:
         with watchdog.limit(grace + 5):
             await store.open()
 
+        with watchdog.limit(grace + 20):
+            executors = await build_executors(store, settings, workspace_id)
+        worker = Worker(
+            store,
+            settings,
+            run_turn=executors.run_turn,
+            run_effect=executors.run_effect,
+            watchdog=watchdog.limit,
+        )
         await worker.run(stop)
     finally:
-        with watchdog.limit(grace):
-            await store.close()
+        try:
+            if executors is not None:
+                with watchdog.limit(grace):
+                    await executors.aclose()
+        finally:
+            with watchdog.limit(grace):
+                await store.close()
 
 
-def _run_daemon(store: PostgresStore, settings: RuntimeSettings, turn: RunTurn, effect: RunEffect | None) -> None:
+def _run_daemon(
+    store: PostgresStore,
+    settings: RuntimeSettings,
+    workspace_id: str,
+    build_executors: BuildExecutors,
+) -> None:
     stop = asyncio.Event()
     watchdog = _DaemonWatchdog()
-    worker = Worker(store, settings, run_turn=turn, run_effect=effect, watchdog=watchdog.limit)
     runner = asyncio.Runner()
     loop = runner.get_loop()
     stopping = False
@@ -146,7 +171,17 @@ def _run_daemon(store: PostgresStore, settings: RuntimeSettings, turn: RunTurn, 
     interrupt = signal.signal(signal.SIGINT, request_shutdown)
     terminate = signal.signal(signal.SIGTERM, request_shutdown)
     try:
-        runner.run(_serve(store, worker, stop, watchdog, settings.shutdown_grace))
+        runner.run(
+            _serve(
+                store,
+                settings,
+                workspace_id,
+                build_executors,
+                stop,
+                watchdog,
+                settings.shutdown_grace,
+            )
+        )
     finally:
         try:
             with watchdog.limit(settings.shutdown_grace):
@@ -176,6 +211,17 @@ def _configure_logging() -> None:
     logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
 
 
+async def _build_demo_executors(
+    store: PostgresStore,
+    settings: RuntimeSettings,
+    workspace_id: str,
+) -> ExecutorBundle:
+    async def close() -> None:
+        return None
+
+    return ExecutorBundle(_demo_turn, None, close)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="assistant", description="BarmaleyAI")
     commands = parser.add_subparsers(dest="command")
@@ -193,8 +239,6 @@ def main() -> int:
     _configure_logging()
     try:
         factory = _PRODUCTION_EXECUTORS
-        if args.command == "serve" and not args.demo and factory is None:
-            raise ConfigurationError("The real agent executor is unavailable until Part A is integrated.")
 
         store, settings, workspace_id = _load_configuration(args.demo)
         if args.command == "chat":
@@ -205,12 +249,10 @@ def main() -> int:
                 finally:
                     runner.run(store.close())
         elif args.demo:
-            _run_daemon(store, settings, _demo_turn, None)
+            _run_daemon(store, settings, workspace_id, _build_demo_executors)
         else:
-            assert factory is not None
-            turn, effect = factory(store, settings)
-            _run_daemon(store, settings, turn, effect)
-    except (ConfigurationError, WorkerGuardError, WorkerError) as exc:
+            _run_daemon(store, settings, workspace_id, factory)
+    except (ConfigurationError, ExecutorConfigurationError, WorkerGuardError, WorkerError) as exc:
         _log.error("application_failed", extra={"reason": str(exc)})
         return 1
     except PoolTimeout:

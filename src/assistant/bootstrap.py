@@ -1,4 +1,4 @@
-import argparse
+ъimport argparse
 import asyncio
 import logging
 import os
@@ -156,10 +156,9 @@ async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatch
                     raise
                 _log.error("agent_worker_blocked", extra={"reason": exc.failure.message})
 
-        extensions = await _build_mcp_extensions(workspace, mcp_runtime, settings)
-
         chat_id = settings.telegram.chat_id if settings.telegram is not None else None
         store = PostgresStore(pool, settings.database_url, telegram_chat_id=chat_id)
+        extensions = await _build_mcp_extensions(workspace, mcp_runtime, settings)
         reminders = ReminderService(store, configured=settings.telegram is not None)
         dispatcher = ToolDispatcher(workspace, extensions, reminders, store, store)
 

@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from typing import Literal
 
-from ..types import Obj, Scope
+from ..domain import Obj, Scope
 
 type ToolEffect = Literal["none", "read", "write", "shell"]
 

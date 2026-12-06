@@ -4,7 +4,7 @@ import unicodedata
 from collections.abc import Callable
 from typing import Any, NoReturn
 
-from ..types import Json, Obj
+from ..domain import Json, Obj
 
 MAX_TOOL_ARGUMENT_BYTES = 64 * 1024
 MAX_JSON_DEPTH = 16

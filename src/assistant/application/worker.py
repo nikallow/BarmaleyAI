@@ -9,6 +9,8 @@ from psycopg import Error
 from psycopg.errors import QueryCanceled
 from psycopg_pool import PoolTimeout
 
+from ..config import AuthorizationError, RuntimeSettings
+from ..domain import Actor, EffectJob, Job, TaskOutcome, TurnError, TurnOutput
 from .ports import (
     CheckWorkerGuard,
     RunEffect,
@@ -20,8 +22,6 @@ from .ports import (
     WorkerQueue,
     WorkerStore,
 )
-from .runtime import AuthorizationError, RuntimeSettings
-from .types import Actor, EffectJob, Job, TaskOutcome, TurnError, TurnOutput
 
 _log = getLogger(__name__)
 

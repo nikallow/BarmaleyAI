@@ -17,8 +17,14 @@ from psycopg.sql import SQL, Composable
 from psycopg.types.json import Json as PgJson
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
-from .ports import StoreConflictError, StoreNotFoundError, StoreUnavailableError, WorkerGuardError, WorkerQueue
-from .types import (
+from ...application.ports import (
+    StoreConflictError,
+    StoreNotFoundError,
+    StoreUnavailableError,
+    WorkerGuardError,
+    WorkerQueue,
+)
+from ...domain import (
     CANCELLED_AFTER_EFFECTS,
     COMPLETED_EFFECTS_WARNING,
     Actor,

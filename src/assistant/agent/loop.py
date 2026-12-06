@@ -3,10 +3,10 @@
 import asyncio
 import json
 
+from ..domain import AssistantTurn, Json, Obj, Scope, ToolCall, ToolResult, TurnError, TurnOutput
+from ..infrastructure.litellm.gateway import GatewayBadRequest, GatewayBadResponse, GatewayBudget, GatewayUnavailable
 from .context import ContextError, ContextSummaryError, ContextTooLarge, ContextUpdateConflict
-from .gateway import GatewayBadRequest, GatewayBadResponse, GatewayBudget, GatewayUnavailable
-from .ports import ChatGateway, ContextProvider, Dispatcher
-from .types import AssistantTurn, Json, Obj, Scope, ToolCall, ToolResult, TurnContextBudget, TurnError, TurnOutput
+from .ports import ChatGateway, ContextProvider, Dispatcher, TurnContextBudget
 
 
 class AgentLoop:

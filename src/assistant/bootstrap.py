@@ -14,16 +14,16 @@ from psycopg import Error
 from psycopg.conninfo import conninfo_to_dict
 from psycopg_pool import PoolTimeout
 
+from .agent.executors import ExecutorBundle, ExecutorConfigurationError, build_production_executors
+from .application.ports import WorkerGuardError
+from .application.service import AgentService
+from .application.worker import Worker, WorkerError
 from .channels.cli import CLI
-from .executors import ExecutorBundle, ExecutorConfigurationError, build_production_executors
-from .ports import WorkerGuardError
-from .runtime import RuntimeSettings, WorkspaceBinding
-from .service import AgentService
-from .store import PostgresStore
-from .types import Actor, Scope, TargetOS, TurnOutput
-from .worker import Worker, WorkerError
+from .config import RuntimeSettings, WorkspaceBinding
+from .domain import Actor, Scope, TargetOS, TurnOutput
+from .infrastructure.postgres.store import PostgresStore
 
-_log = logging.getLogger("assistant.main")
+_log = logging.getLogger("assistant.bootstrap")
 
 type BuildExecutors = Callable[[PostgresStore, RuntimeSettings, str], Awaitable[ExecutorBundle]]
 _PRODUCTION_EXECUTORS: BuildExecutors = build_production_executors

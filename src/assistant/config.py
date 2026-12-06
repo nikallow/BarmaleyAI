@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from math import isfinite
 from types import MappingProxyType
 
-from .types import Actor, EffectAuthorization, TargetOS
+from .domain import Actor, EffectAuthorization, TargetOS
 
 
 class AuthorizationError(ValueError):

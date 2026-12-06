@@ -5,8 +5,8 @@ import json
 from collections.abc import Awaitable, Callable
 from typing import Protocol
 
-from .ports import ChatGateway, ContextStore
-from .types import Actor, ApplicationEvent, HistorySnapshot, MessageRecord, Obj, Scope, Summary, TurnContextBudget
+from ..domain import Actor, ApplicationEvent, HistorySnapshot, MessageRecord, Obj, Scope, Summary
+from .ports import ChatGateway, ContextStore, TurnContextBudget
 
 type TokenCounter = Callable[[tuple[Obj, ...], tuple[Obj, ...], float], Awaitable[int]]
 

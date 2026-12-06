@@ -12,7 +12,7 @@ from types import MappingProxyType
 from typing import Any, Literal, cast
 from uuid import uuid4
 
-from .types import Json, Obj, RunResult, RunSpec, Scope
+from ...domain import Json, Obj, RunResult, RunSpec, Scope
 
 _log = logging.getLogger(__name__)
 

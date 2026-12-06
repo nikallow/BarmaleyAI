@@ -1,10 +1,8 @@
 import logging
 from typing import Literal
 
-from ..mcp_adapter import MCPAdapter, MCPProtocolError, MCPTimeoutError, RemoteTool
-from ..mcp_runtime import MCPCleanupError, MCPRuntimeError, MCPUnavailableError, ServerProfile
-from ..ports import Dispatcher, SandboxRunner
-from ..types import (
+from ..agent.ports import Dispatcher
+from ..domain import (
     Json,
     Obj,
     RunResult,
@@ -13,7 +11,10 @@ from ..types import (
     ToolCall,
     ToolResult,
 )
+from ..extensions.mcp import MCPAdapter, MCPProtocolError, MCPTimeoutError, RemoteTool
+from ..infrastructure.docker.mcp import MCPCleanupError, MCPRuntimeError, MCPUnavailableError, ServerProfile
 from .policy import PolicyDecision, ToolPolicy, ToolSpec
+from .ports import SandboxRunner
 from .validation import parse_json_object
 
 _MAX_TEXT_LENGTH = 4096

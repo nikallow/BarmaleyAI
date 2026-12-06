@@ -15,10 +15,10 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, TextContent
 from pydantic import ValidationError
 
-from .mcp_runtime import MCPRuntime, MCPRuntimeError, MCPUnavailableError, ServerProfile
-from .tools.policy import ToolSpec
-from .tools.validation import normalize_object_schema, validate_json_value, validate_tool_arguments
-from .types import Json, Obj
+from ..domain import Json, Obj
+from ..infrastructure.docker.mcp import MCPRuntime, MCPRuntimeError, MCPUnavailableError, ServerProfile
+from ..tools.policy import ToolSpec
+from ..tools.validation import normalize_object_schema, validate_json_value, validate_tool_arguments
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 _MAX_PAGES = 8

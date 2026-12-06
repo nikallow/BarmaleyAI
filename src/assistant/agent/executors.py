@@ -6,17 +6,23 @@ import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+from ..application.ports import RunEffect, RunTurn
+from ..config import RuntimeSettings
+from ..domain import Obj
+from ..extensions.mcp import MCPAdapter
+from ..infrastructure.docker.mcp import (
+    DEFAULT_ALLOWED_TOOLS,
+    DEFAULT_SERVER_ID,
+    DockerMCPRuntime,
+    MCPRuntimeError,
+    load_mcp_image,
+)
+from ..infrastructure.docker.workspace import load_sandbox_config
+from ..infrastructure.litellm.gateway import Gateway
+from ..infrastructure.postgres.store import PostgresStore
+from ..tools.dispatcher import ToolDispatcher
 from .context import ContextBuilder, GatewaySummaryGenerator
-from .gateway import Gateway
 from .loop import AgentLoop
-from .mcp_adapter import MCPAdapter
-from .mcp_runtime import DEFAULT_ALLOWED_TOOLS, DEFAULT_SERVER_ID, DockerMCPRuntime, MCPRuntimeError, load_mcp_image
-from .ports import RunEffect, RunTurn
-from .runtime import RuntimeSettings
-from .sandbox import load_sandbox_config
-from .store import PostgresStore
-from .tools.dispatch import ToolDispatcher
-from .types import Obj
 
 _log = logging.getLogger("assistant.executors")
 _CHAT_ALIAS = "assistant-chat"

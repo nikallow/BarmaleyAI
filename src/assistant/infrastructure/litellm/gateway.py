@@ -6,8 +6,8 @@ import math
 
 import httpx
 
-from .ports import ChatGateway
-from .types import AssistantTurn, Json, Obj, ToolCall
+from ...agent.ports import ChatGateway
+from ...domain import AssistantTurn, Json, Obj, ToolCall
 
 
 class GatewayError(Exception):

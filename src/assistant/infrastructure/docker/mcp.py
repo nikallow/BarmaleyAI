@@ -10,7 +10,7 @@ from math import isfinite
 from typing import Protocol
 from uuid import uuid4
 
-from .sandbox import (
+from .runtime import (
     CLEANUP_BUDGET_SECONDS,
     CPU_LIMIT,
     MEMORY_LIMIT,

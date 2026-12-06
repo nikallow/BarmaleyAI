@@ -3,10 +3,10 @@ from collections.abc import Awaitable, Callable
 from json import dumps
 from uuid import UUID, uuid4
 
-from ..ports import StoreConflictError, StoreNotFoundError, StoreUnavailableError
-from ..runtime import AuthorizationError, RuntimeSettings
-from ..service import AgentService
-from ..types import COMPLETED_EFFECTS_WARNING, MessageRecord, Proposal, TaskRef, TaskView
+from ..application.ports import StoreConflictError, StoreNotFoundError, StoreUnavailableError
+from ..application.service import AgentService
+from ..config import AuthorizationError, RuntimeSettings
+from ..domain import COMPLETED_EFFECTS_WARNING, MessageRecord, Proposal, TaskRef, TaskView
 
 _HELP = """/new [title]              Create and select a conversation
 /list                     List conversations

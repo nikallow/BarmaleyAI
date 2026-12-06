@@ -38,6 +38,7 @@ from .types import (
     TerminalStatus,
     ToolCall,
     ToolResult,
+    TurnContextBudget,
     TurnOutput,
 )
 
@@ -91,7 +92,16 @@ class Dispatcher(Protocol):
 
 
 class ContextProvider(Protocol):
-    async def prepare(self, scope: Scope, text: str, *, deadline: float) -> tuple[Obj, ...]: ...
+    async def prepare(
+        self,
+        scope: Scope,
+        text: str,
+        *,
+        tools: tuple[Obj, ...],
+        turn_messages: tuple[Obj, ...],
+        context_budget: TurnContextBudget,
+        deadline: float,
+    ) -> tuple[Obj, ...]: ...
 
 
 class WorkerGuardError(RuntimeError):

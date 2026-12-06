@@ -6,7 +6,7 @@ import json
 from .context import ContextError, ContextSummaryError, ContextTooLarge, ContextUpdateConflict
 from .gateway import GatewayBadRequest, GatewayBadResponse, GatewayBudget, GatewayUnavailable
 from .ports import ChatGateway, ContextProvider, Dispatcher
-from .types import AssistantTurn, Obj, Scope, ToolCall, ToolResult, TurnError, TurnOutput
+from .types import AssistantTurn, Json, Obj, Scope, ToolCall, ToolResult, TurnContextBudget, TurnError, TurnOutput
 
 
 class AgentLoop:
@@ -17,13 +17,16 @@ class AgentLoop:
         context: ContextProvider,
         *,
         model_alias: str = "assistant-chat",
-        max_steps: int = 6,
+        max_steps: int = 8,
+        max_tool_calls: int = 12,
         max_output: int = 1200,
     ) -> None:
         if not model_alias.strip():
             raise ValueError("model_alias must not be empty")
         if max_steps <= 0:
             raise ValueError("max_steps must be positive")
+        if max_tool_calls <= 0:
+            raise ValueError("max_tool_calls must be positive")
         if max_output <= 0:
             raise ValueError("max_output must be positive")
 
@@ -32,6 +35,7 @@ class AgentLoop:
         self._context = context
         self._model_alias = model_alias
         self._max_steps = max_steps
+        self._max_tool_calls = max_tool_calls
         self._max_output = max_output
 
     async def __call__(self, scope: Scope, text: str, *, deadline: float) -> TurnOutput:
@@ -62,22 +66,37 @@ class AgentLoop:
             raise TurnError("context_failed") from exc
 
     async def _run_turn(self, scope: Scope, text: str, deadline: float) -> TurnOutput:
-        prompt_messages = list(await self._context.prepare(scope, text, deadline=deadline))
-        if not prompt_messages or prompt_messages[-1] != {"role": "user", "content": text}:
-            raise TurnError("invalid_context")
-
         turn_messages: list[Obj] = [{"role": "user", "content": text}]
-        for _ in range(self._max_steps):
+        seen_call_ids: set[str] = set()
+        tool_count = 0
+        context_budget = TurnContextBudget()
+        for step in range(self._max_steps):
+            can_accept_calls = step < self._max_steps - 1 and tool_count < self._max_tool_calls
+            schemas = self._dispatcher.schemas(scope) if can_accept_calls else []
+            prompt_messages = list(
+                await self._context.prepare(
+                    scope,
+                    text,
+                    tools=tuple(schemas),
+                    turn_messages=tuple(turn_messages[1:]),
+                    context_budget=context_budget,
+                    deadline=deadline,
+                )
+            )
+            if not prompt_messages or tuple(prompt_messages[-len(turn_messages) :]) != tuple(turn_messages):
+                raise TurnError("invalid_context")
+
             turn = await self._gateway.complete(
                 messages=prompt_messages,
-                tools=self._dispatcher.schemas(scope),
+                tools=schemas,
                 model=self._model_alias,
                 max_output=self._max_output,
             )
             if turn.finish_reason in {"length", "content_filter"}:
                 raise TurnError(f"model_{turn.finish_reason}")
 
-            if turn.calls and not _valid_call_group(turn.calls):
+            call_ids = {call.id for call in turn.calls}
+            if turn.calls and (not _valid_call_group(turn.calls) or seen_call_ids.intersection(call_ids)):
                 raise TurnError("invalid_tool_call_group")
 
             assistant_message = _assistant_message(turn)
@@ -89,10 +108,34 @@ class AgentLoop:
                     raise TurnError("empty_model_response")
                 return TurnOutput(tuple(turn_messages))
 
+            if not can_accept_calls:
+                raise TurnError("tool_budget_exceeded")
+
+            seen_call_ids.update(call_ids)
+            remaining_calls = self._max_tool_calls - tool_count
+            if len(turn.calls) > remaining_calls:
+                tool_count = self._max_tool_calls
+                for call in turn.calls:
+                    result = ToolResult(
+                        call_id=call.id,
+                        status="limit",
+                        content={
+                            "error_code": "tool_budget_exceeded",
+                            "message": "The tool call group exceeds the remaining turn budget.",
+                        },
+                    )
+                    tool_message = _tool_result_message(result)
+                    prompt_messages.append(tool_message)
+                    turn_messages.append(tool_message)
+                continue
+
+            tool_count += len(turn.calls)
             for call in turn.calls:
                 result = await self._dispatcher.invoke(scope, call, deadline=deadline)
                 if result.call_id != call.id:
                     raise TurnError("dispatcher_call_id_mismatch")
+                if result.content.get("code") == "mcp_cleanup_error":
+                    raise TurnError("cleanup_unconfirmed")
                 tool_message = _tool_result_message(result)
                 prompt_messages.append(tool_message)
                 turn_messages.append(tool_message)
@@ -103,7 +146,7 @@ class AgentLoop:
 def _assistant_message(turn: AssistantTurn) -> Obj:
     message: Obj = {"role": "assistant", "content": turn.text}
     if turn.calls:
-        calls: list[Obj] = []
+        calls: list[Json] = []
         for call in turn.calls:
             calls.append(
                 {

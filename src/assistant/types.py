@@ -57,6 +57,11 @@ class TurnOutput:
     messages: tuple[Obj, ...]
 
 
+@dataclass
+class TurnContextBudget:
+    compactions: int = 0
+
+
 class TurnError(Exception):
     """A terminal agent failure identified by a stable application error code."""
 

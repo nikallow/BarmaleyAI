@@ -30,17 +30,12 @@ class GatewayBadResponse(GatewayError):
     """Ответ proxy не соответствует ожидаемой форме."""
 
 
-_RETRY_STATUSES = {429, 500, 502, 503, 504}
-
-
 class Gateway(ChatGateway):
     def __init__(
         self,
         base_url: str,
         api_key: str,
-        timeout_s: float = 60.0,
-        max_retries: int = 2,
-        backoff_s: float = 1.0,
+        timeout_s: float = 90.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         if not base_url.strip():
@@ -49,16 +44,9 @@ class Gateway(ChatGateway):
             raise ValueError("api_key must not be empty")
         if timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
-        if max_retries < 0:
-            raise ValueError("max_retries must not be negative")
-        if backoff_s < 0:
-            raise ValueError("backoff_s must not be negative")
-
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._timeout_s = timeout_s
-        self._max_retries = max_retries
-        self._backoff_s = backoff_s
         self._client = httpx.AsyncClient(timeout=timeout_s, transport=transport)
 
     async def complete(
@@ -74,18 +62,34 @@ class Gateway(ChatGateway):
 
         body: Obj = {
             "model": model,
-            "messages": messages,
-            "tools": tools,
+            "messages": _json_items(messages),
+            "tools": _json_items(tools),
             "max_tokens": max_output,
         }
-        data = await self._post("/chat/completions", body)
+        deadline = asyncio.get_running_loop().time() + self._timeout_s
+        data = await self._post("/chat/completions", body, deadline=deadline)
         return _parse_chat(data)
 
-    async def embed(self, alias: str, texts: list[str]) -> list[list[float]]:
+    async def count_tokens(
+        self,
+        *,
+        messages: list[Obj],
+        tools: list[Obj],
+        model: str,
+        deadline: float,
+    ) -> int:
+        body: Obj = {"model": model, "messages": _json_items(messages), "tools": _json_items(tools)}
+        data = await self._post("/utils/token_counter", body, deadline=deadline, unversioned=True)
+        count = data.get("total_tokens")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise GatewayBadResponse("token counter total_tokens must be a non-negative integer")
+        return count
+
+    async def embed(self, alias: str, texts: list[str], *, deadline: float) -> list[list[float]]:
         if not texts:
             return []
         input_values: list[Json] = [text for text in texts]
-        data = await self._post("/embeddings", {"model": alias, "input": input_values})
+        data = await self._post("/embeddings", {"model": alias, "input": input_values}, deadline=deadline)
         raw_items = _as_list(data.get("data"), "data")
         indexed_vectors: list[tuple[int, list[float]]] = []
         for position, raw_item in enumerate(raw_items):
@@ -107,38 +111,50 @@ class Gateway(ChatGateway):
 
         indexed_vectors.sort(key=lambda item: item[0])
         vectors = [vector for _, vector in indexed_vectors]
-        if len(vectors) != len(texts):
+        indexes = [index for index, _ in indexed_vectors]
+        if len(vectors) != len(texts) or indexes != list(range(len(texts))):
             raise GatewayBadResponse("embeddings count does not match input count")
         return vectors
 
-    async def _post(self, path: str, body: Obj) -> Obj:
-        url = self._base_url + path
+    async def _post(
+        self,
+        path: str,
+        body: Obj,
+        *,
+        deadline: float,
+        unversioned: bool = False,
+    ) -> Obj:
+        loop = asyncio.get_running_loop()
+        remaining = min(self._timeout_s, deadline - loop.time())
+        if remaining <= 0:
+            raise GatewayUnavailable("LiteLLM request deadline already expired.")
+        base_url = self._base_url
+        if unversioned and base_url.endswith("/v1"):
+            base_url = base_url[:-3]
+        url = base_url + path
         headers = {"Authorization": f"Bearer {self._api_key}"}
-        last_error = "unknown error"
-        for attempt in range(self._max_retries + 1):
+        try:
+            async with asyncio.timeout(remaining):
+                response = await self._client.post(url, json=body, headers=headers, timeout=remaining)
+            response.raise_for_status()
             try:
-                response = await self._client.post(url, json=body, headers=headers)
-                response.raise_for_status()
-                try:
-                    parsed: object = response.json()
-                except json.JSONDecodeError as exc:
-                    raise GatewayBadResponse(f"invalid JSON from proxy: {exc}") from exc
-                json_value = _to_json(parsed, "proxy response")
-                return _as_object(json_value, "proxy response")
-            except httpx.HTTPStatusError as exc:
-                status = exc.response.status_code
-                text = exc.response.text[:2000]
-                if _is_budget_error(status, text):
-                    raise GatewayBudget(text) from exc
-                if status in _RETRY_STATUSES:
-                    last_error = f"HTTP {status}: {text}"
-                else:
-                    raise GatewayBadRequest(f"HTTP {status}: {text}") from exc
-            except httpx.RequestError as exc:
-                last_error = f"network error: {exc}"
-            if attempt < self._max_retries:
-                await asyncio.sleep(self._backoff_s * (2**attempt))
-        raise GatewayUnavailable(last_error)
+                parsed: object = response.json()
+            except json.JSONDecodeError as exc:
+                raise GatewayBadResponse(f"invalid JSON from proxy: {exc}") from exc
+            json_value = _to_json(parsed, "proxy response")
+            return _as_object(json_value, "proxy response")
+        except TimeoutError as exc:
+            raise GatewayUnavailable("LiteLLM request timed out.") from exc
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            text = exc.response.text[:2000]
+            if _is_budget_error(status, text):
+                raise GatewayBudget(text) from exc
+            if status in {408, 429} or status >= 500:
+                raise GatewayUnavailable(f"HTTP {status}: {text}") from exc
+            raise GatewayBadRequest(f"HTTP {status}: {text}") from exc
+        except httpx.RequestError as exc:
+            raise GatewayUnavailable(f"network error: {exc}") from exc
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -171,8 +187,8 @@ def _parse_chat(data: Obj) -> AssistantTurn:
         text=text,
         calls=calls,
         finish_reason=finish_reason,
-        input_tokens=_int_or_none(usage.get("prompt_tokens")),
-        output_tokens=_int_or_none(usage.get("completion_tokens")),
+        input_tokens=_usage_count(usage, "prompt_tokens"),
+        output_tokens=_usage_count(usage, "completion_tokens"),
     )
 
 
@@ -211,6 +227,12 @@ def _to_json(value: object, label: str) -> Json:
     raise GatewayBadResponse(f"{label} contains a non-JSON value")
 
 
+def _json_items(values: list[Obj]) -> list[Json]:
+    result: list[Json] = []
+    result.extend(values)
+    return result
+
+
 def _as_object(value: Json, label: str) -> Obj:
     if not isinstance(value, dict):
         raise GatewayBadResponse(f"{label} must be an object")
@@ -223,9 +245,12 @@ def _as_list(value: Json, label: str) -> list[Json]:
     return value
 
 
-def _int_or_none(value: Json) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
+def _usage_count(usage: Obj, key: str) -> int | None:
+    if key not in usage:
         return None
+    value = usage[key]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise GatewayBadResponse(f"usage.{key} must be a non-negative integer")
     return value
 
 

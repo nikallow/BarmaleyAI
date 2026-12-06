@@ -5,9 +5,9 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 
-from assistant.channels.telegram.models import TelegramUpdate
+from assistant.channels.telegram.models import TelegramReply, TelegramUpdate
 from assistant.channels.telegram.ports import TelegramResponseTooLargeError, TelegramUnavailableError
-from assistant.domain.delivery import Delivery, SendResult
+from assistant.domain.delivery import TELEGRAM_TEXT_LIMIT, Delivery, SendResult
 from assistant.domain.errors import AssistantError, ConflictError, ProtocolError
 from assistant.domain.json import Json, Object, text_value
 from assistant.domain.time import Deadline
@@ -20,6 +20,7 @@ from assistant.infrastructure.telegram.parsing import (
 )
 
 _RESPONSE_BYTES = 1024 * 1024
+_MAX_POLL_RETRY_AFTER = 86400
 _telegram_request = ContextVar("telegram_request", default=False)
 
 
@@ -51,7 +52,7 @@ class TelegramTransport:
 
     async def get_me(self, *, deadline: Deadline) -> int:
         status, data = await self._request("getMe", {}, deadline=deadline)
-        bot = _api_result(status, data)
+        bot = _api_result(status, data, polling=True)
         if not isinstance(bot, dict) or bot.get("is_bot") is not True:
             invalid_response()
 
@@ -72,7 +73,7 @@ class TelegramTransport:
             payload["offset"] = offset
 
         status, data = await self._request("getUpdates", payload, deadline=deadline)
-        return parse_updates(_api_result(status, data), offset=offset, limit=limit)
+        return parse_updates(_api_result(status, data, polling=True), offset=offset, limit=limit)
 
     async def answer_callback_query(self, callback_id: str, *, deadline: Deadline) -> None:
         if not callback_id:
@@ -89,9 +90,20 @@ class TelegramTransport:
         if delivery.destination != self._chat_id:
             return SendResult("rejected_permanent", error_code="recipient_changed")
 
-        payload: Object = {"chat_id": self._chat_id, "text": delivery.text}
-        if delivery.buttons:
-            payload["reply_markup"] = {"inline_keyboard": [[button] for button in delivery.buttons]}
+        return await self.send_reply(TelegramReply(delivery.text, delivery.buttons), deadline=deadline)
+
+    async def send_reply(self, reply: TelegramReply, *, deadline: Deadline) -> SendResult:
+        if not 1 <= len(reply.text) <= TELEGRAM_TEXT_LIMIT:
+            return SendResult("rejected_permanent", error_code="telegram_invalid_message_length")
+
+        payload: Object = {"chat_id": self._chat_id, "text": reply.text}
+        if reply.buttons:
+            for button in reply.buttons:
+                data = button.get("callback_data")
+                if not isinstance(data, str) or not 1 <= len(data.encode()) <= 64:
+                    return SendResult("rejected_permanent", error_code="telegram_invalid_callback_data")
+
+            payload["reply_markup"] = {"inline_keyboard": [[button] for button in reply.buttons]}
 
         try:
             status, data = await self._request("sendMessage", payload, deadline=deadline)
@@ -149,7 +161,7 @@ def _retry_after(data: Object) -> int | None:
     return None
 
 
-def _api_result(status: int, data: Object) -> Json:
+def _api_result(status: int, data: Object, *, polling: bool = False) -> Json:
     if status == 200 and data["ok"] is True:
         return data["result"]
     if data["ok"] is not False or status != data["error_code"]:
@@ -157,8 +169,13 @@ def _api_result(status: int, data: Object) -> Json:
 
     match status:
         case 429:
+            retry_after = _retry_after(data)
+            if polling and retry_after is not None and retry_after > _MAX_POLL_RETRY_AFTER:
+                msg = "telegram_retry_after_excessive"
+                raise ProtocolError(msg, "Telegram requested a polling delay exceeding 24 hours")
+
             msg = "telegram_rate_limit"
-            raise TelegramUnavailableError(msg, "Telegram rate limit exceeded", retry_after=_retry_after(data))
+            raise TelegramUnavailableError(msg, "Telegram rate limit exceeded", retry_after=retry_after)
         case 401 | 403:
             msg = "telegram_unauthorized"
             raise AssistantError(msg, "Telegram rejected bot authorization")

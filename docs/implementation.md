@@ -102,7 +102,8 @@ infrastructure.telegram → channels.telegram.models, channels.telegram.ports
 | `ToolDefinition` | Формирует модельную схему и валидирует те же аргументы |
 | `LiteLLMGateway` | Один HTTP-клиент для model calls процесса, закрывается при остановке |
 | `TelegramTransport` | Один HTTPX-клиент для `getMe`, `getUpdates`, `answerCallbackQuery` и отправки в разрешённый чат |
-| `TelegramPoller` | Один последовательный цикл на бота. Авторизация, ключ запроса и продвижение персистентного checkpoint |
+| `TelegramHandler` | Команды, отдельный ChannelSession, проверка Confirm. Использует ApplicationService и MemoryService |
+| `TelegramPoller` | Один последовательный цикл на бота. Авторизация, ключ запроса, персистентный checkpoint и непосредственный ответ |
 | `DeliverySender` | Независимый цикл получения и завершения исходящих доставок |
 | `ChannelSession`, `CLI` | Активный диалог и интерактивный терминальный интерфейс владельца |
 | `PostgresPool`, `PostgresStore` | Асинхронный пул, соединения с `DictRow` и транзакционная реализация всех store-контрактов |
@@ -118,7 +119,7 @@ Scope, Deadline, Transcript и результаты операций перед�
 | Граница | Объявление |
 | --- | --- |
 | Прикладное хранение, Worker, очередь, память, Scheduler, outbox, Telegram checkpoint | `src/assistant/application/ports.py` |
-| `UpdateSource`, `UpdateHandler` | `src/assistant/channels/telegram/ports.py` |
+| `UpdateSource`, `UpdateHandler`, `ReplyTransport` | `src/assistant/channels/telegram/ports.py` |
 | ModelGateway, ContextStore, ContextProvider, ContextSession, Dispatcher | `src/assistant/agent/ports.py` |
 | WorkspaceBackend, Extensions, ProposalStore, EffectJournal, ReminderBackend | `src/assistant/tools/ports.py` |
 | ReminderStore | `src/assistant/application/reminders.py` |
@@ -126,11 +127,18 @@ Scope, Deadline, Transcript и результаты операций перед�
 
 `WorkspaceBackend.execute` принимает только доверенный Scope и нормализованный WorkspaceRequest. Для операции записи callback `observe` фиксирует известный EffectObservation до завершения очистки. В итоговом OperationResult эффект и cleanup представлены отдельно. Нельзя потерять полученный эффект при таймауте или очистке.
 
-`TelegramTransport` выполняет один POST на вызов с абсолютным дедлайном. Ответ читается потоково в пределах 1 МиБ и разбирается как UTF-8 JSON. Клиент запрашивает `Accept-Encoding: identity` и отклоняет сжатый ответ до декодирования. Это ограничивает память независимо от размера распакованного HTTP-чанка. Логирование URL и сетевых подробностей HTTPX и HTTP Core подавляется в контексте вызова Bot API. Сетевые ошибки передаются фиксированными сообщениями без текста исходного исключения. Timeout или неясный результат `sendMessage` остаётся `uncertain`. Bootstrap пока использует этот адаптер для исходящей доставки.
+`TelegramTransport` выполняет один POST на вызов с абсолютным дедлайном. Ответ читается потоково в пределах 1 МиБ и разбирается как UTF-8 JSON. Клиент запрашивает `Accept-Encoding: identity` и отклоняет сжатый ответ до декодирования. Это ограничивает память независимо от размера распакованного HTTP-чанка. Логирование URL и сетевых подробностей HTTPX и HTTP Core подавляется в контексте вызова Bot API. Сетевые ошибки передаются фиксированными сообщениями без текста исходного исключения. Timeout или неясный результат `sendMessage` остаётся `uncertain`. Bootstrap использует один TelegramTransport для polling, непосредственных ответов и DeliverySender.
+Входящий канал при отказе Bot API останавливается независимо. Ошибки прикладного хранения и программные сбои
+передаются общему supervision. При выключении daemon дожидается остановки всех задач перед закрытием клиента.
 
 `ToolResult.proposal_id` является внутренним доверенным полем, не частью произвольного вывода инструмента. AgentLoop возвращает TurnResult с transcript и идентификаторами Proposal. Runtime проверяет их принадлежность исходному Turn и сохраняет итог одной транзакцией.
 
 `WorkerStore.finish` повторно проверяет отмену и журнал эффектов под блокировкой задачи. `ReminderStore` объединяет изменение напоминания и фиксацию исхода эффекта. `Outbox.finish_delivery` разрешает возврат в pending только при известном временном отказе и неизрасходованных попытках. `MemoryStore.reserve_remember` резервирует запрос до внешнего вызова. Существующая завершённая операция возвращает прежний результат, а повтор зарезервированной или неопределённой операции не вызывает модель повторно.
+
+`UpdateHandler.handle` возвращает `TelegramReply` с текстом и кнопками после завершения прикладной операции.
+`ReplyTransport` отправляет ответ и отвечает на авторизованный callback после `advance`. `ServiceStore.replay_submit`,
+`ServiceStore.replay_conversation` и `MemoryStore.replay_remember` читают прежний результат по RequestKey.
+Они используют сохранённые аргументы для проверки fingerprint и оставляют состояние операций прежним.
 
 ## Транзакционная модель
 

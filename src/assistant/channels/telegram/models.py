@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 
+from assistant.domain.json import Object
+
 
 @dataclass(frozen=True, slots=True)
 class TelegramOwner:
@@ -19,6 +21,13 @@ class TelegramMessage:
 
 
 @dataclass(frozen=True, slots=True)
+class CallbackMessage:
+    bot_id: int
+    text: str
+    has_button: bool
+
+
+@dataclass(frozen=True, slots=True)
 class TelegramCallback:
     update_id: int
     user_id: int
@@ -27,6 +36,7 @@ class TelegramCallback:
     callback_id: str
     message_id: int
     data: str
+    origin: CallbackMessage | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,3 +45,9 @@ class IgnoredUpdate:
 
 
 type TelegramUpdate = TelegramMessage | TelegramCallback | IgnoredUpdate
+
+
+@dataclass(frozen=True, slots=True)
+class TelegramReply:
+    text: str
+    buttons: tuple[Object, ...] = ()

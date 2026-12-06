@@ -1,19 +1,20 @@
-import asyncio
 import logging
-from asyncio import sleep
+from asyncio import sleep, timeout
 from datetime import datetime, timedelta
 from time import monotonic
 from uuid import UUID
 
 from assistant.application.ports import TelegramUpdates
-from assistant.channels.telegram.models import IgnoredUpdate, TelegramOwner, TelegramUpdate
+from assistant.channels.telegram.models import IgnoredUpdate, TelegramCallback, TelegramOwner, TelegramUpdate
 from assistant.channels.telegram.ports import (
+    ReplyTransport,
+    TelegramPollingStoppedError,
     TelegramResponseTooLargeError,
     TelegramUnavailableError,
     UpdateHandler,
     UpdateSource,
 )
-from assistant.domain.errors import ConflictError, PersistenceError
+from assistant.domain.errors import AssistantError, ConflictError, PersistenceError, ProtocolError
 from assistant.domain.identity import RequestKey
 from assistant.domain.time import Deadline
 
@@ -23,6 +24,16 @@ _POLL_TIMEOUT = 25
 _HTTP_BUDGET = 35
 _BATCH_LIMIT = 20
 _BATCH_BUDGET = 300
+_REPLY_BUDGET = 5
+_BOT_API_REJECTIONS = {"telegram_unauthorized", "telegram_polling_conflict", "telegram_rejected"}
+
+
+def _is_api_rejection(error: AssistantError) -> bool:
+    return isinstance(error, (ProtocolError, TelegramUnavailableError)) or error.failure.code in _BOT_API_REJECTIONS
+
+
+def _polling_refusal(error: AssistantError) -> TelegramPollingStoppedError:
+    return TelegramPollingStoppedError(error.failure.code, "Telegram rejected inbound polling")
 
 
 async def _backoff(error: TelegramUnavailableError | PersistenceError, delay: int) -> int:
@@ -42,11 +53,13 @@ class TelegramPoller:
         handler: UpdateHandler,
         *,
         owner: TelegramOwner,
+        replies: ReplyTransport,
     ) -> None:
         self._source = source
         self._updates = updates
         self._handler = handler
         self._owner = owner
+        self._replies = replies
         self._running = False
 
     async def run(self) -> None:
@@ -68,6 +81,11 @@ class TelegramPoller:
                 return await self._source.get_me(deadline=Deadline.after(_HTTP_BUDGET))
             except TelegramUnavailableError as error:
                 delay = await _backoff(error, delay)
+            except AssistantError as error:
+                if not _is_api_rejection(error):
+                    raise
+
+                raise _polling_refusal(error) from None
 
     async def _poll(self, bot_id: int) -> None:
         network_delay = store_delay = 1
@@ -87,13 +105,18 @@ class TelegramPoller:
             except TelegramUnavailableError as error:
                 network_delay = await _backoff(error, network_delay)
                 continue
-            except TelegramResponseTooLargeError:
+            except TelegramResponseTooLargeError as error:
                 if limit == 1:
-                    raise
+                    raise _polling_refusal(error) from None
 
                 limit = max(1, limit // 2)
                 _log.warning("telegram_polling_batch_reduced", extra={"reason": f"limit={limit}"})
                 continue
+            except AssistantError as error:
+                if not _is_api_rejection(error):
+                    raise
+
+                raise _polling_refusal(error) from None
 
             network_delay = 1
             error = await self._process_batch(bot_id, generation, observed_at, batch)
@@ -124,22 +147,67 @@ class TelegramPoller:
         self, bot_id: int, generation: UUID, observed_at: datetime, batch: tuple[TelegramUpdate, ...]
     ) -> PersistenceError | None:
         deadline = Deadline.after(_BATCH_BUDGET)
-        async with asyncio.timeout(deadline.remaining()):
-            for update in batch:
-                deadline.require()
-                if (
-                    not isinstance(update, IgnoredUpdate)
-                    and update.user_id == self._owner.user_id
-                    and update.chat_id == self._owner.chat_id
-                    and update.chat_type == "private"
-                ):
-                    request = RequestKey(self._owner.owner_id, "telegram", f"{bot_id}:{generation}:{update.update_id}")
-                    await self._handler.handle(request, update)
+        budget = timeout(deadline.remaining())
+        try:
+            async with budget:
+                error = await self._process_updates(bot_id, generation, observed_at, batch, deadline=deadline)
+        except TimeoutError:
+            if not budget.expired():
+                raise
 
-                deadline.require()
-                try:
-                    await self._updates.advance(bot_id, generation, update.update_id, observed_at=observed_at)
-                except PersistenceError as error:
-                    return error
+            error = None
+
+        if budget.expired() or deadline.remaining() <= 0:
+            _log.info("telegram_batch_budget_exhausted")
+
+        return error
+
+    async def _process_updates(
+        self,
+        bot_id: int,
+        generation: UUID,
+        observed_at: datetime,
+        batch: tuple[TelegramUpdate, ...],
+        *,
+        deadline: Deadline,
+    ) -> PersistenceError | None:
+        for update in batch:
+            if deadline.remaining() <= 0:
+                break
+
+            authorized = (
+                not isinstance(update, IgnoredUpdate)
+                and update.user_id == self._owner.user_id
+                and update.chat_id == self._owner.chat_id
+                and update.chat_type == "private"
+            )
+            reply = None
+            if authorized:
+                request = RequestKey(self._owner.owner_id, "telegram", f"{bot_id}:{generation}:{update.update_id}")
+                reply = await self._handler.handle(request, update, bot_id=bot_id)
+
+            if deadline.remaining() <= 0:
+                break
+
+            try:
+                await self._updates.advance(bot_id, generation, update.update_id, observed_at=observed_at)
+            except PersistenceError as error:
+                return error
+
+            if authorized and isinstance(update, TelegramCallback):
+                await self._answer_callback(update.callback_id)
+            if reply is not None:
+                result = await self._replies.send_reply(reply, deadline=Deadline.after(_REPLY_BUDGET))
+                if result.status != "sent":
+                    _log.warning("telegram_reply_failed", extra={"reason": result.error_code})
 
         return None
+
+    async def _answer_callback(self, callback_id: str) -> None:
+        try:
+            await self._replies.answer_callback_query(callback_id, deadline=Deadline.after(_REPLY_BUDGET))
+        except AssistantError as error:
+            if not _is_api_rejection(error):
+                raise
+
+            _log.warning("telegram_callback_answer_failed", extra={"reason": error.failure.code})

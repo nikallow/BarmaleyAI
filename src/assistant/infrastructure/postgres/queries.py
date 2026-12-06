@@ -41,10 +41,12 @@ VALUES (%(owner_id)s, %(channel)s, %(request_key)s, %(operation)s, %(fingerprint
 ON CONFLICT (owner_id, channel, request_key) DO NOTHING RETURNING request_key
 """
 
-LOCK_REQUEST = """
+READ_REQUEST = """
 SELECT operation, payload_fingerprint, status, result FROM incoming_requests
-WHERE owner_id = %(owner_id)s AND channel = %(channel)s AND request_key = %(request_key)s FOR UPDATE
+WHERE owner_id = %(owner_id)s AND channel = %(channel)s AND request_key = %(request_key)s
 """
+
+LOCK_REQUEST = READ_REQUEST + " FOR UPDATE"
 
 FINISH_REQUEST = """
 UPDATE incoming_requests SET status = %(status)s, result = %(result)s, finished_at = clock_timestamp()

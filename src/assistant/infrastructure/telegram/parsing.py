@@ -1,6 +1,12 @@
 from typing import Never
 
-from assistant.channels.telegram.models import IgnoredUpdate, TelegramCallback, TelegramMessage, TelegramUpdate
+from assistant.channels.telegram.models import (
+    CallbackMessage,
+    IgnoredUpdate,
+    TelegramCallback,
+    TelegramMessage,
+    TelegramUpdate,
+)
 from assistant.domain.errors import ProtocolError
 from assistant.domain.json import Json, Object, parse_json
 
@@ -96,6 +102,30 @@ def _message(update_id: int, message: Object) -> TelegramMessage | IgnoredUpdate
     return TelegramMessage(update_id, sender, chat_id, chat_type, message_id, text)
 
 
+def _has_callback_button(message: Object, data: str) -> bool:
+    if "reply_markup" not in message:
+        return False
+
+    rows = _object(message["reply_markup"]).get("inline_keyboard")
+    if not isinstance(rows, list) or not all(isinstance(row, list) for row in rows):
+        invalid_response()
+
+    return any(_object(button).get("callback_data") == data for row in rows if isinstance(row, list) for button in row)
+
+
+def _callback_origin(message: Object, data: str) -> CallbackMessage | None:
+    if "from" not in message or "text" not in message:
+        return None
+    if any(field in message for field in ("sender_chat", "forward_origin", "via_bot", "is_automatic_forward")):
+        return None
+
+    sender = _object(message["from"])
+    if sender.get("is_bot") is not True:
+        return None
+
+    return CallbackMessage(integer(sender.get("id")), _string(message["text"]), _has_callback_button(message, data))
+
+
 def _callback(update_id: int, callback: Object) -> TelegramCallback | IgnoredUpdate:
     callback_id = _identifier(callback.get("id"))
     user_id = integer(_object(callback.get("from")).get("id"))
@@ -112,11 +142,13 @@ def _callback(update_id: int, callback: Object) -> TelegramCallback | IgnoredUpd
             invalid_response()
         return IgnoredUpdate(update_id)
 
-    chat_id, chat_type, message_id, date = _message_location(_object(callback.get("message")))
-    if date == 0 or message_id == 0 or data is None:
+    message = _object(callback.get("message"))
+    chat_id, chat_type, message_id, date = _message_location(message)
+    if data is None:
         return IgnoredUpdate(update_id)
 
-    return TelegramCallback(update_id, user_id, chat_id, chat_type, callback_id, message_id, data)
+    origin = _callback_origin(message, data) if date > 0 and message_id > 0 else None
+    return TelegramCallback(update_id, user_id, chat_id, chat_type, callback_id, message_id, data, origin)
 
 
 def parse_updates(result: Json, *, offset: int | None, limit: int) -> tuple[TelegramUpdate, ...]:

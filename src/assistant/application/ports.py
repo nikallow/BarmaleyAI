@@ -12,6 +12,10 @@ from assistant.domain.tools import ApprovedResult
 
 
 class ServiceStore(Protocol):
+    async def replay_submit(self, request: RequestKey, *, text: str) -> int | None: ...
+
+    async def replay_conversation(self, request: RequestKey, *, title: str) -> Conversation | None: ...
+
     async def create_conversation(self, request: RequestKey, *, title: str, workspace_id: str) -> Conversation: ...
 
     async def list_conversations(self, owner_id: str) -> tuple[Conversation, ...]: ...
@@ -42,6 +46,10 @@ class ServiceStore(Protocol):
 
 
 class MemoryStore(Protocol):
+    async def replay_remember(
+        self, request: RequestKey, *, seq: int, visibility: Visibility
+    ) -> MemoryRecord | None: ...
+
     async def reserve_remember(
         self, request: RequestKey, source: MessageRef, visibility: Visibility, *, embedding_space: str
     ) -> str | MemoryRecord: ...

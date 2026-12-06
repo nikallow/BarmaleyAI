@@ -1,7 +1,8 @@
 from typing import Protocol
 
-from assistant.channels.telegram.models import TelegramCallback, TelegramMessage, TelegramUpdate
-from assistant.domain.errors import ProtocolError, UnavailableError
+from assistant.channels.telegram.models import TelegramCallback, TelegramMessage, TelegramReply, TelegramUpdate
+from assistant.domain.delivery import SendResult
+from assistant.domain.errors import AssistantError, ProtocolError, UnavailableError
 from assistant.domain.identity import RequestKey
 from assistant.domain.time import Deadline
 
@@ -17,6 +18,10 @@ class TelegramResponseTooLargeError(ProtocolError):
         super().__init__("telegram_response_too_large", "Telegram response exceeds the byte limit")
 
 
+class TelegramPollingStoppedError(AssistantError):
+    """A permanent rejection or protocol problem in the inbound Bot API."""
+
+
 class UpdateSource(Protocol):
     async def get_me(self, *, deadline: Deadline) -> int: ...
 
@@ -28,6 +33,14 @@ class UpdateSource(Protocol):
 
 
 class UpdateHandler(Protocol):
-    async def handle(self, request: RequestKey, update: TelegramMessage | TelegramCallback) -> None:
+    async def handle(
+        self, request: RequestKey, update: TelegramMessage | TelegramCallback, *, bot_id: int
+    ) -> TelegramReply | None:
         """Return after durable registration or completion, using stable arguments on replay."""
         ...
+
+
+class ReplyTransport(Protocol):
+    async def send_reply(self, reply: TelegramReply, *, deadline: Deadline) -> SendResult: ...
+
+    async def answer_callback_query(self, callback_id: str, *, deadline: Deadline) -> None: ...

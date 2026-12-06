@@ -6,10 +6,11 @@ from uuid import UUID, uuid4
 
 from assistant.application.memory import MemoryService
 from assistant.application.service import ApplicationService
+from assistant.channels.arguments import positive_id, remember_arguments, uuid_argument
 from assistant.channels.session import ChannelSession
 from assistant.domain.errors import AssistantError, ConflictError, UnavailableError
 from assistant.domain.identity import RequestKey
-from assistant.domain.memory import MessageRef, Visibility
+from assistant.domain.memory import MessageRef
 from assistant.domain.tasks import Proposal, TaskView
 
 _HELP = """/new [title]                       Create and select a conversation
@@ -118,16 +119,16 @@ class CLI:
             case "/list":
                 await self._list_conversations()
             case "/use":
-                await self._select_conversation(_uuid_argument(argument, "/use <conversation_id>"))
+                await self._select_conversation(uuid_argument(argument, "/use <conversation_id>"))
             case "/history":
                 await self._history()
             case "/status":
-                task_id = _task_argument(argument, "/status")
+                task_id = positive_id(argument, "/status")
                 _print_task(await self._service.status(self._owner_id, task_id))
             case "/cancel":
-                await self._cancel(_task_argument(argument, "/cancel"))
+                await self._cancel(positive_id(argument, "/cancel"))
             case "/confirm":
-                proposal_id = _uuid_argument(argument, "/confirm <proposal_id>")
+                proposal_id = uuid_argument(argument, "/confirm <proposal_id>")
                 return await self._service.proposal(self._owner_id, proposal_id)
             case "/remember":
                 await self._remember(argument)
@@ -158,13 +159,8 @@ class CLI:
             _write(f"{selected} {conversation.id}  {conversation.title}")
 
     async def _select_conversation(self, conversation_id: UUID) -> None:
-        for conversation in await self._service.list_conversations(self._owner_id):
-            if conversation.id == conversation_id:
-                self._session.active_conversation = conversation.id
-                _write(f"Selected {conversation.id}  {conversation.title}")
-                return
-
-        raise AssistantError(code="conversation_not_found", message="Conversation not found")
+        conversation = self._session.select(await self._service.list_conversations(self._owner_id), conversation_id)
+        _write(f"Selected {conversation.id}  {conversation.title}")
 
     async def _cancel(self, task_id: int) -> None:
         view = await self._service.cancel(self._request_key(), task_id)
@@ -184,19 +180,7 @@ class CLI:
             msg = "memory_unavailable"
             raise AssistantError(msg, "Memory service is not configured")
 
-        tokens = argument.split()
-        if not tokens or len(tokens) > 2:
-            msg = "Usage: /remember <seq> [conversation|owner]"
-            raise ValueError(msg)
-
-        seq = _task_argument(tokens[0], "/remember")
-        visibility: Visibility = "conversation"
-        if len(tokens) == 2:
-            if tokens[1] == "owner":
-                visibility = "owner"
-            elif tokens[1] != "conversation":
-                msg = "Visibility must be 'conversation' or 'owner'"
-                raise ValueError(msg)
+        seq, visibility = remember_arguments(argument)
 
         conversation_id = self._session.require_conversation()
         record = await self._memory.remember(
@@ -245,22 +229,6 @@ async def _deliver[T](owner_id: str, send: Callable[[RequestKey], Awaitable[T]])
     except UnavailableError:
         # A lost response can hide a committed submission. Retry only the idempotent operation with the same key.
         return await send(request)
-
-
-def _uuid_argument(argument: str, usage: str) -> UUID:
-    try:
-        return UUID(argument)
-    except ValueError:
-        msg = f"Usage: {usage} (expected UUID)"
-        raise ValueError(msg) from None
-
-
-def _task_argument(argument: str, command: str) -> int:
-    if not argument.isascii() or not argument.isdecimal() or len(argument) > 19 or not 0 < int(argument) < 2**63:
-        msg = f"Usage: {command} <id> (expected positive integer)"
-        raise ValueError(msg)
-
-    return int(argument)
 
 
 def _print_task(view: TaskView) -> None:

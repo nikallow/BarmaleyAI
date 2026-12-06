@@ -9,7 +9,13 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from assistant.channels.telegram.models import IgnoredUpdate, TelegramCallback, TelegramMessage
+from assistant.channels.telegram.models import (
+    CallbackMessage,
+    IgnoredUpdate,
+    TelegramCallback,
+    TelegramMessage,
+    TelegramReply,
+)
 from assistant.channels.telegram.ports import TelegramResponseTooLargeError, TelegramUnavailableError
 from assistant.domain.delivery import Delivery
 from assistant.domain.errors import AssistantError, ConflictError, ProtocolError
@@ -94,7 +100,7 @@ def test_get_updates_decodes_supported_events_and_keeps_ignored_ids(offset: int 
     assert updates == (
         TelegramMessage(19, 42, 42, "private", 17, "Привет 🌍"),
         TelegramCallback(21, 42, 42, "private", "query", 17, "✓"),
-        IgnoredUpdate(22),
+        TelegramCallback(22, 42, 42, "private", "query", 17, "✓"),
         IgnoredUpdate(23),
         IgnoredUpdate(24),
         IgnoredUpdate(25),
@@ -335,5 +341,59 @@ def test_send_message_rejects_untrusted_destination_before_http() -> None:
             assert result.error_code == "recipient_changed"
         finally:
             await transport.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("retry_after", [0, -1, True, "73", 86401])
+def test_polling_rejects_invalid_or_excessive_rate_limit_delay(retry_after: Json) -> None:
+    async def run() -> None:
+        body = {"ok": False, "error_code": 429, "parameters": {"retry_after": retry_after}}
+        async with _reply(httpx.Response(429, json=body)) as transport:
+            with pytest.raises(ProtocolError):
+                await transport.get_updates(offset=None, poll_timeout=25, limit=20, deadline=Deadline.after(35))
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("data", ["", "ы" * 33])
+def test_reply_rejects_callback_data_outside_byte_limit(data: str) -> None:
+    async def run() -> None:
+        transport = TelegramTransport(_BOT_PATH_SEGMENT, 42, transport=httpx.MockTransport(unexpected_request))
+        try:
+            reply = TelegramReply("Review", ({"text": "Confirm", "callback_data": data},))
+
+            result = await transport.send_reply(reply, deadline=Deadline.after(3))
+
+            assert result.status == "rejected_permanent"
+            assert result.error_code == "telegram_invalid_callback_data"
+        finally:
+            await transport.close()
+
+    def unexpected_request(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"Unexpected {request.method} request")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("author", "has_button"), [(42, True), (42, False), (77, True)])
+def test_callback_captures_original_bot_sender_text_and_keyboard(author: int, *, has_button: bool) -> None:
+    async def run() -> None:
+        data = "confirm:payload"
+        button = {"text": "Confirm", "callback_data": data if has_button else "different"}
+        message: Object = {
+            **_MESSAGE,
+            "text": "Trusted preview",
+            "from": {"id": author, "is_bot": True},
+            "reply_markup": {"inline_keyboard": [[button]]},
+        }
+        callback: Object = {**_CALLBACK, "data": data, "message": message}
+        body = {"ok": True, "result": [{"update_id": 19, "callback_query": callback}]}
+
+        async with _reply(httpx.Response(200, json=body)) as transport:
+            (result,) = await transport.get_updates(offset=None, poll_timeout=25, limit=20, deadline=Deadline.after(35))
+
+        assert isinstance(result, TelegramCallback)
+        assert result.origin == CallbackMessage(author, "Trusted preview", has_button)
 
     asyncio.run(run())

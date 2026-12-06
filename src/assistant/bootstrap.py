@@ -20,6 +20,10 @@ from assistant.application.service import ApplicationService
 from assistant.application.worker import Worker
 from assistant.channels.cli import CLI
 from assistant.channels.delivery import DeliverySender
+from assistant.channels.telegram.handler import TelegramHandler
+from assistant.channels.telegram.models import TelegramOwner
+from assistant.channels.telegram.polling import TelegramPoller
+from assistant.channels.telegram.ports import TelegramPollingStoppedError
 from assistant.config import Settings, load_settings
 from assistant.domain.errors import AssistantError, FatalExecutionError, PersistenceError, UnavailableError
 from assistant.domain.time import Deadline
@@ -168,7 +172,7 @@ async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatch
             abort_process=_abort_process,
         )
 
-        telegram = (telegram_transport, chat_id) if telegram_transport is not None and chat_id is not None else None
+        telegram = _telegram_services(settings, store, gateway, telegram_transport)
         await _run_services(worker, store, telegram, stop=stop, watchdog=watchdog)
     finally:
         with watchdog.limit(_SHUTDOWN_GRACE_SECONDS):
@@ -178,26 +182,59 @@ async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatch
             await pool.close()
 
 
+def _telegram_services(
+    settings: Settings, store: PostgresStore, gateway: LiteLLMGateway, transport: TelegramTransport | None
+) -> tuple[TelegramTransport, int, TelegramPoller] | None:
+    telegram = settings.telegram
+    if transport is None or telegram is None:
+        return None
+
+    service = ApplicationService(store, owner_id=settings.owner_id, authorization=settings.authorization)
+    memory = MemoryService(
+        store,
+        gateway,
+        owner_id=settings.owner_id,
+        model=settings.gateway.embedding_model,
+        space=settings.gateway.embedding_space,
+    )
+    handler = TelegramHandler(service, memory, bot_token=telegram.token)
+    owner = TelegramOwner(settings.owner_id, telegram.user_id, telegram.chat_id)
+    poller = TelegramPoller(transport, store, handler, owner=owner, replies=transport)
+
+    return transport, telegram.chat_id, poller
+
+
+async def _supervise_telegram(poller: TelegramPoller, stop: asyncio.Event) -> None:
+    try:
+        await poller.run()
+    except TelegramPollingStoppedError as error:
+        _log.warning("telegram_polling_stopped", extra={"reason": error.failure.code})
+        await stop.wait()
+    else:
+        msg = "Telegram poller returned unexpectedly"
+        raise RuntimeError(msg)
+
+
 async def _run_services(
     worker: Worker,
     store: PostgresStore,
-    telegram: tuple[TelegramTransport, int] | None,
+    telegram: tuple[TelegramTransport, int, TelegramPoller] | None,
     *,
     stop: asyncio.Event,
     watchdog: _DaemonWatchdog,
 ) -> None:
     tasks: list[asyncio.Task[None]] = [asyncio.create_task(worker.run(), name="worker")]
     if telegram is not None:
-        telegram_transport, chat_id = telegram
+        telegram_transport, chat_id, poller = telegram
         scheduler = Scheduler(store, destination=chat_id)
         delivery = DeliverySender(store, telegram_transport)
         tasks.extend(
             (
                 asyncio.create_task(scheduler.run(), name="scheduler"),
                 asyncio.create_task(delivery.run(), name="delivery"),
+                asyncio.create_task(_supervise_telegram(poller, stop), name="telegram"),
             )
         )
-        _log.info("telegram_inbound_not_integrated", extra={"reason": "Telegram outbound active; poller pending"})
 
     stop_task = asyncio.create_task(stop.wait(), name="stop")
     primary_error: BaseException | None = None
@@ -230,7 +267,8 @@ async def _shutdown_services(
     critical_error: BaseException | None = None
     for task, result in zip(tasks, results, strict=True):
         if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
-            _log.error("service_shutdown_error", extra={"reason": f"{task.get_name()}: {result}"})
+            reason = result.failure.code if isinstance(result, AssistantError) else type(result).__name__
+            _log.error("service_shutdown_error", extra={"reason": f"{task.get_name()}: {reason}"})
             if critical_error is None and isinstance(result, (PersistenceError, FatalExecutionError)):
                 critical_error = result
 
@@ -301,7 +339,7 @@ def main() -> int:
     command: object = args.command
 
     try:
-        settings = load_settings(os.environ)
+        settings = load_settings(os.environ, tolerate_invalid_telegram=command == "serve")
     except (ValueError, KeyError) as exc:
         sys.stderr.write(f"Invalid configuration: {exc}\n")
         return 2
@@ -311,6 +349,8 @@ def main() -> int:
         return 0
 
     _configure_logging(settings.log_level)
+    if settings.telegram_configuration_invalid:
+        _log.warning("telegram_disabled", extra={"reason": "telegram_invalid_configuration"})
 
     try:
         if command == "serve":

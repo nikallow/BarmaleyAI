@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 from pgvector import Vector
 from pgvector.psycopg import register_vector_async
@@ -12,10 +13,10 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import PoolTimeout
 
 from assistant.application.ports import WorkerQueue
-from assistant.domain.delivery import Delivery, SendResult
+from assistant.domain.delivery import TELEGRAM_TEXT_LIMIT, Delivery, SendResult, clip_message
 from assistant.domain.errors import AssistantError, ConflictError, FatalExecutionError, PersistenceError
 from assistant.domain.identity import Authorization, Channel, Grant, RequestKey, Scope
-from assistant.domain.json import Json, Object, encode_json, fingerprint, object_value
+from assistant.domain.json import Object, encode_json, fingerprint, object_value
 from assistant.domain.memory import (
     Embedding,
     HistoryItem,
@@ -325,6 +326,59 @@ def _reminder_from_row(row: Mapping[str, object]) -> Reminder:
     )
 
 
+async def _replay_request(conn: AsyncConnection[DictRow], request: RequestKey, operation: str) -> DictRow | None:
+    row = await (
+        await conn.execute(
+            queries.READ_REQUEST,
+            {"owner_id": request.owner_id, "channel": request.channel, "request_key": request.key},
+        )
+    ).fetchone()
+
+    if row is not None and _str(row, "operation") != operation:
+        msg = "request_conflict"
+        raise ConflictError(msg, "Request key was already used for a different operation")
+
+    return row
+
+
+def _recorded_request_result(row: DictRow) -> Object:
+    if _str(row, "status") != "completed" or not isinstance(row["result"], dict):
+        msg = "request_incomplete"
+        raise ConflictError(msg, "Request has no confirmed result")
+
+    return object_value(row["result"])
+
+
+def _verify_fingerprint(row: DictRow, expected: str) -> None:
+    if _str(row, "payload_fingerprint") != expected:
+        msg = "request_conflict"
+        raise ConflictError(msg, "Request key was already used for a different payload")
+
+
+def _submit_fingerprint(conversation_id: UUID, text: str, authorization: Authorization) -> str:
+    return fingerprint(
+        {
+            "conversation_id": str(conversation_id),
+            "text": text,
+            "workspace_id": authorization.workspace_id,
+            "grants": [*sorted(authorization.grants)],
+            "policy_version": authorization.policy_version,
+            "workspace_version": authorization.workspace_version,
+        }
+    )
+
+
+def _remember_fingerprint(source: MessageRef, visibility: Visibility, embedding_space: str) -> str:
+    return fingerprint(
+        {
+            "conversation_id": str(source.conversation_id),
+            "seq": source.seq,
+            "visibility": visibility,
+            "embedding_space": embedding_space,
+        }
+    )
+
+
 async def _reserve_or_load_request(
     conn: AsyncConnection[DictRow],
     request: RequestKey,
@@ -434,9 +488,8 @@ async def _enqueue_task_delivery(
     text: str,
     buttons: Sequence[Object] = (),
 ) -> None:
-    clean_text = text.strip() or "(empty)"
-    if len(clean_text) > 4096:
-        clean_text = clean_text[:4093] + "..."
+    footer = f"\n\n/status {task_id} · Full result in CLI"
+    clean_text = clip_message(text, TELEGRAM_TEXT_LIMIT - len(footer)) + footer
 
     await conn.execute(
         """
@@ -536,8 +589,10 @@ def _format_terminal_delivery(
         if recovered
         else f"Task {task_id} finished with status {status} ({error_code})."
     )
+    if status == "uncertain":
+        base += "\nWarning: External actions may have occurred. Check their outcome before repeating the request."
     if known_summaries:
-        return f"{base} Known effects: {', '.join(known_summaries)}."
+        base += "\nKnown effects: " + ", ".join(known_summaries)
 
     return base
 
@@ -569,7 +624,7 @@ async def _expire_queued_tasks(conn: AsyncConnection[DictRow], *, telegram_chat_
                 conn,
                 task_id=exp_id,
                 destination=telegram_chat_id,
-                text=f"Task {exp_id} expired while waiting in the queue.",
+                text=f"Task {exp_id}: failed (queue_expired)\nExpired while waiting in the queue.",
             )
 
 
@@ -783,7 +838,7 @@ async def _append_completed_turn(
         for prow in prop_rows:
             pid = str(_uuid(prow, "id"))
             tool = _str(prow, "tool_name")
-            delivery_buttons.append({"text": f"Confirm {tool}", "callback_data": f"confirm:{pid}"})
+            delivery_buttons.append({"text": f"Review {tool}", "callback_data": f"review:{pid}"})
 
     entries: list[tuple[Literal["message", "event"], Object]] = [
         ("message", msg.to_json()) for msg in outcome.transcript.messages
@@ -911,6 +966,68 @@ class PostgresStore:
 
                 return tuple(_conversation_from_row(row) for row in rows)
 
+    async def replay_conversation(self, request: RequestKey, *, title: str) -> Conversation | None:
+        with _translate_store_errors():
+            async with self._pool.connection() as conn:
+                recorded = await _replay_request(conn, request, "create_conversation")
+                if recorded is None:
+                    return None
+
+                result = _recorded_request_result(recorded)
+                row = await (
+                    await conn.execute(
+                        "SELECT * FROM conversations WHERE id = %(id)s AND owner_id = %(owner_id)s",
+                        {"id": _uuid(result, "conversation_id"), "owner_id": request.owner_id},
+                    )
+                ).fetchone()
+
+                if row is None:
+                    msg = "store_inconsistent"
+                    raise PersistenceError(msg, "Recorded conversation is missing")
+
+                conversation = _conversation_from_row(row)
+                if conversation.title != title:
+                    msg = "request_conflict"
+                    raise ConflictError(msg, "Request key was already used for a different payload")
+
+                _verify_fingerprint(recorded, fingerprint({"title": title, "workspace_id": conversation.workspace_id}))
+
+                return conversation
+
+    async def replay_submit(self, request: RequestKey, *, text: str) -> int | None:
+        with _translate_store_errors():
+            async with self._pool.connection() as conn:
+                recorded = await _replay_request(conn, request, "submit")
+                if recorded is None:
+                    return None
+
+                result = _recorded_request_result(recorded)
+                task_id = _int(result, "task_id")
+                row = await (
+                    await conn.execute(
+                        """SELECT * FROM tasks WHERE id = %(id)s AND owner_id = %(owner_id)s
+                        AND source = %(channel)s AND kind = 'turn'""",
+                        {"id": task_id, "owner_id": request.owner_id, "channel": request.channel},
+                    )
+                ).fetchone()
+
+                if row is None:
+                    msg = "store_inconsistent"
+                    raise PersistenceError(msg, "Recorded Turn is missing")
+                if _str(row, "text") != text:
+                    msg = "request_conflict"
+                    raise ConflictError(msg, "Request key was already used for a different Turn text")
+
+                authorization = Authorization(
+                    workspace_id=_str(row, "workspace_id"),
+                    grants=_grants(row["grants"]),
+                    policy_version=_str(row, "policy_version"),
+                    workspace_version=_str(row, "workspace_version"),
+                )
+                _verify_fingerprint(recorded, _submit_fingerprint(_uuid(row, "conversation_id"), text, authorization))
+
+                return task_id
+
     async def submit(
         self,
         request: RequestKey,
@@ -920,17 +1037,7 @@ class PostgresStore:
         authorization: Authorization,
         queue_seconds: float,
     ) -> int:
-        grants_json: list[Json] = [*sorted(authorization.grants)]
-        fp = fingerprint(
-            {
-                "conversation_id": str(conversation_id),
-                "text": text,
-                "workspace_id": authorization.workspace_id,
-                "grants": grants_json,
-                "policy_version": authorization.policy_version,
-                "workspace_version": authorization.workspace_version,
-            }
-        )
+        fp = _submit_fingerprint(conversation_id, text, authorization)
 
         with _translate_store_errors():
             async with self._pool.connection() as conn, conn.transaction():
@@ -1094,7 +1201,7 @@ class PostgresStore:
                                 conn,
                                 task_id=task_id,
                                 destination=self._telegram_chat_id,
-                                text=f"Task {task_id} was cancelled before execution.",
+                                text=f"Task {task_id}: cancelled\nCancelled before execution.",
                             )
                 elif current_status == "running":
                     await conn.execute(
@@ -1269,6 +1376,47 @@ class PostgresStore:
 
     # --- MemoryStore ---
 
+    async def replay_remember(self, request: RequestKey, *, seq: int, visibility: Visibility) -> MemoryRecord | None:
+        with _translate_store_errors():
+            async with self._pool.connection() as conn:
+                recorded = await _replay_request(conn, request, "remember")
+                if recorded is None:
+                    return None
+
+                match _str(recorded, "status"):
+                    case "reserved":
+                        msg = "remember_in_progress"
+                        raise ConflictError(msg, "The previous memory request has no confirmed result")
+                    case "uncertain":
+                        msg = "remember_uncertain"
+                        raise ConflictError(msg, "The previous memory request had an uncertain result")
+
+                result = _recorded_request_result(recorded)
+                if "memory_id" not in result:
+                    msg = "remember_failed"
+                    raise AssistantError(msg, "The previous memory request failed")
+
+                row = await (
+                    await conn.execute(
+                        """SELECT m.* FROM memories m JOIN conversations c ON c.id = m.source_conversation_id
+                        WHERE m.id = %(id)s AND c.owner_id = %(owner_id)s""",
+                        {"id": _uuid(result, "memory_id"), "owner_id": request.owner_id},
+                    )
+                ).fetchone()
+
+                if row is None:
+                    msg = "store_inconsistent"
+                    raise PersistenceError(msg, "Recorded memory is missing")
+
+                record = self._memory_from_row(row)
+                if record.source.seq != seq or record.visibility != visibility:
+                    msg = "request_conflict"
+                    raise ConflictError(msg, "Request key was already used for a different payload")
+
+                _verify_fingerprint(recorded, _remember_fingerprint(record.source, record.visibility, record.space))
+
+                return record
+
     async def reserve_remember(
         self,
         request: RequestKey,
@@ -1277,14 +1425,7 @@ class PostgresStore:
         *,
         embedding_space: str,
     ) -> str | MemoryRecord:
-        fp = fingerprint(
-            {
-                "conversation_id": str(source.conversation_id),
-                "seq": source.seq,
-                "visibility": visibility,
-                "embedding_space": embedding_space,
-            }
-        )
+        fp = _remember_fingerprint(source, visibility, embedding_space)
 
         with _translate_store_errors():
             async with self._pool.connection() as conn, conn.transaction():
@@ -1574,7 +1715,7 @@ class PostgresStore:
 
         if source == "telegram" and self._telegram_chat_id is not None:
             delivery_text = (
-                final_text
+                f"Task {scope.task_id}: completed\n\n{final_text}"
                 if final_text is not None
                 else _format_terminal_delivery(scope.task_id, final_status, error_code, known_summaries)
             )
@@ -2102,6 +2243,9 @@ class PostgresStore:
                 for row in due_rows:
                     reminder_id = _uuid(row, "id")
                     message = _str(row, "message")
+                    timezone = _str(row, "timezone")
+                    scheduled_at = _dt(row, "scheduled_at").astimezone(ZoneInfo(timezone))
+                    text = f"Reminder {reminder_id}\nScheduled: {scheduled_at.isoformat()} ({timezone})\n\n{message}"
 
                     await conn.execute(
                         """
@@ -2113,7 +2257,7 @@ class PostgresStore:
                             "id": uuid4(),
                             "reminder_id": reminder_id,
                             "destination": destination,
-                            "text": message,
+                            "text": text,
                         },
                     )
                     enqueued = await (await conn.execute(queries.ENQUEUE_REMINDER, {"id": reminder_id})).fetchone()

@@ -16,6 +16,13 @@ class MemoryService:
         self._model = model
         self._space = space
 
+    async def replay_remember(self, request: RequestKey, seq: int, visibility: Visibility) -> MemoryRecord | None:
+        if request.owner_id != self._owner_id:
+            msg = "unauthorized"
+            raise AssistantError(msg, "Owner is not authorized")
+
+        return await self._store.replay_remember(request, seq=seq, visibility=visibility)
+
     async def remember(
         self, request: RequestKey, source: MessageRef, visibility: Visibility = "conversation"
     ) -> MemoryRecord:

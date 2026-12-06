@@ -23,7 +23,7 @@ from assistant.channels.delivery import DeliverySender
 from assistant.config import Settings, load_settings
 from assistant.domain.errors import AssistantError, FatalExecutionError, UnavailableError
 from assistant.domain.time import Deadline
-from assistant.extensions.unavailable import UnavailableExtensions
+from assistant.extensions.agents import WorkspaceExtensions
 from assistant.infrastructure.docker.mcp import DEFAULT_ALLOWED_TOOLS, DEFAULT_SERVER_ID, DockerMCPRuntime
 from assistant.infrastructure.docker.runtime import ContainerLimits, DockerContainerRuntime
 from assistant.infrastructure.docker.workspace import DockerWorkspaceBackend
@@ -34,6 +34,7 @@ from assistant.infrastructure.postgres.pool import PostgresPool
 from assistant.infrastructure.postgres.store import PostgresStore
 from assistant.infrastructure.telegram.transport import TelegramTransport
 from assistant.tools.dispatcher import ToolDispatcher
+from assistant.tools.ports import WorkspaceBackend
 
 _log = logging.getLogger("assistant.bootstrap")
 _SHUTDOWN_GRACE_SECONDS = 15.0
@@ -97,8 +98,9 @@ def _configure_logging(level_name: str) -> None:
 async def _build_mcp_extensions(
     runtime: DockerMCPRuntime,
     settings: Settings,
-) -> UnavailableExtensions:
-    fallback = UnavailableExtensions()
+    workspace: WorkspaceBackend,
+) -> WorkspaceExtensions:
+    fallback = WorkspaceExtensions(workspace)
     deadline = Deadline.after(settings.docker.timeout)
     try:
         profile = await runtime.verify_ready(
@@ -115,7 +117,7 @@ async def _build_mcp_extensions(
         _log.warning("mcp_startup_unavailable", extra={"reason": exc.failure.message})
         return fallback
 
-    return MCPEnabledExtensions(adapter, tools)
+    return MCPEnabledExtensions(workspace, adapter, tools)
 
 
 async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatchdog) -> None:
@@ -157,7 +159,7 @@ async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatch
 
         chat_id = settings.telegram.chat_id if settings.telegram is not None else None
         store = PostgresStore(pool, settings.database_url, telegram_chat_id=chat_id)
-        extensions = await _build_mcp_extensions(mcp_runtime, settings)
+        extensions = await _build_mcp_extensions(mcp_runtime, settings, workspace)
         reminders = ReminderService(store, configured=settings.telegram is not None)
         dispatcher = ToolDispatcher(workspace, extensions, reminders, store, store)
 

@@ -212,6 +212,9 @@ async def _skill_harness() -> _SkillHarness:
         ".agents/skills/duplicate/SKILL.md": (
             "---\nname: duplicate\nname: duplicate\ndescription: Duplicate key.\n---\nDo not publish.\n"
         ),
+        ".agents/skills/null-metadata/SKILL.md": (
+            "---\nname: null-metadata\ndescription: Null optional metadata.\nlicense: null\n---\nDo not publish.\n"
+        ),
     }
     workspace = _Workspace(files)
     provider = WorkspaceExtensions(workspace)

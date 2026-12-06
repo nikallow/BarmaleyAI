@@ -315,11 +315,11 @@ def _validate_skill_metadata(metadata_value: dict[str, object], directory_name: 
 def _validate_optional_skill_metadata(metadata_value: dict[str, object]) -> None:
     for field in ("license", "compatibility", "allowed-tools"):
         value = metadata_value.get(field)
-        if value is not None and (not isinstance(value, str) or len(value) > 1024):
+        if field in metadata_value and (not isinstance(value, str) or len(value) > 1024):
             msg = f"Skill {field} must be a string of at most 1024 characters"
             raise ValueError(msg)
     metadata = metadata_value.get("metadata")
-    if metadata is not None and (
+    if "metadata" in metadata_value and (
         not isinstance(metadata, dict)
         or any(not isinstance(key, str) or not isinstance(value, str) for key, value in metadata.items())
     ):

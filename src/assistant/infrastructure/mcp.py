@@ -20,9 +20,10 @@ from assistant.domain.identity import Scope
 from assistant.domain.json import Json, Object
 from assistant.domain.time import Deadline
 from assistant.domain.tools import OperationResult
-from assistant.extensions.unavailable import UnavailableExtensions
+from assistant.extensions.agents import WorkspaceExtensions
 from assistant.infrastructure.docker.mcp import MCPLaunchSpec, MCPRuntime, ServerProfile
 from assistant.tools.catalog import ToolDefinition
+from assistant.tools.ports import WorkspaceBackend
 from assistant.tools.validation import (
     MAX_TOOL_ARGUMENT_BYTES,
     normalize_object_schema,
@@ -318,12 +319,14 @@ def _unavailable(message: str, *, code: str = _MCP_UNAVAILABLE) -> UnavailableEr
     return UnavailableError(code, message)
 
 
-class MCPEnabledExtensions(UnavailableExtensions):
+class MCPEnabledExtensions(WorkspaceExtensions):
     def __init__(
         self,
+        workspace: WorkspaceBackend,
         adapter: MCPAdapter,
         tools: tuple[RemoteTool, ...],
     ) -> None:
+        super().__init__(workspace)
         self._adapter = adapter
         self._tools = {tool.definition.name: tool for tool in tools}
         if len(self._tools) != len(tools):

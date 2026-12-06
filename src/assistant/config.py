@@ -2,6 +2,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
+from re import fullmatch
 from typing import Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -55,6 +56,7 @@ class Settings:
     execution_seconds: float
     log_level: str
     otlp_endpoint: str | None
+    telegram_configuration_invalid: bool = False
 
 
 def _required(env: Mapping[str, str], key: str) -> str:
@@ -101,18 +103,28 @@ def _grants(raw: str) -> frozenset[Grant]:
     return frozenset(result)
 
 
+class TelegramConfigurationError(ValueError):
+    pass
+
+
 def _telegram_settings(env: Mapping[str, str]) -> TelegramSettings | None:
     token, user, chat = (env.get(name, "") for name in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_USER_ID", "TELEGRAM_CHAT_ID"))
     if not (token or user or chat):
         return None
-    if not token or not user or not chat or int(user) <= 0 or int(chat) != int(user):
+    if (
+        fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token) is None
+        or fullmatch(r"[0-9]{1,19}", user) is None
+        or fullmatch(r"[0-9]{1,19}", chat) is None
+        or not 0 < int(user) < 2**63
+        or int(chat) != int(user)
+    ):
         msg = "Telegram requires a bot token and one matching positive private chat/user ID"
-        raise ValueError(msg)
+        raise TelegramConfigurationError(msg)
 
     return TelegramSettings(token, int(user), int(chat))
 
 
-def load_settings(env: Mapping[str, str]) -> Settings:
+def load_settings(env: Mapping[str, str], *, tolerate_invalid_telegram: bool = False) -> Settings:
     timezone = _required(env, "ASSISTANT_TIMEZONE")
     ZoneInfo(timezone)
 
@@ -149,7 +161,15 @@ def load_settings(env: Mapping[str, str]) -> Settings:
         _integer(env, "ASSISTANT_CONTEXT_RESERVE", "512"),
         _integer(env, "ASSISTANT_SUMMARY_OUTPUT", "1024"),
     )
-    telegram = _telegram_settings(env)
+    telegram_configuration_invalid = False
+    try:
+        telegram = _telegram_settings(env)
+    except TelegramConfigurationError:
+        if not tolerate_invalid_telegram:
+            raise
+
+        telegram = None
+        telegram_configuration_invalid = True
 
     log_level = env.get("ASSISTANT_LOG_LEVEL", "INFO")
     if log_level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
@@ -184,4 +204,5 @@ def load_settings(env: Mapping[str, str]) -> Settings:
         _positive(env, "ASSISTANT_EXECUTION_SECONDS", "300"),
         log_level,
         env.get("OTEL_EXPORTER_OTLP_ENDPOINT") or None,
+        telegram_configuration_invalid,
     )

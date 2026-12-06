@@ -101,3 +101,23 @@ Shell выбирается при запуске: `bash` или `pwsh`. Обра
 | Наблюдаемость | `ASSISTANT_LOG_LEVEL`, `OTEL_EXPORTER_OTLP_ENDPOINT` |
 
 Context window задаётся оператором по фактической модели. Embedding alias и space задаются вместе или оба остаются пустыми. Space должен однозначно определять совместимость векторов, включая размерность и ревизию модели. В отдельной конфигурации LiteLLM добавляется маршрут embeddings только после проверки API. Команда check-config проверяет синтаксис настроек, а не доступность внешних сервисов.
+
+## Telegram
+
+1. Создайте бота командой `/newbot` в [BotFather](https://t.me/BotFather). Сохраните токен в локальном `.env`
+   с ограниченным доступом.
+2. Откройте приватный чат с новым ботом и отправьте заранее выбранную уникальную тестовую фразу.
+3. До запуска daemon прочитайте `getUpdates` через доверенный локальный HTTPS-клиент без `offset`.
+   Передавайте токен клиенту через защищённый ввод. Отключите журналирование URL.
+   Найдите отправленную вами фразу в `message.text`, проверьте `message.chat.type == "private"` и возьмите
+   `message.from.id` и `message.chat.id`. Используйте числовые ID из этого update.
+   [getUpdates](https://core.telegram.org/bots/api#getupdates)
+4. Укажите токен в `TELEGRAM_BOT_TOKEN` и оба совпадающих положительных ID в `TELEGRAM_USER_ID` и
+   `TELEGRAM_CHAT_ID`. Проверьте настройки через `mise run check-config`, затем запустите `mise run serve`.
+   Для бота должен быть доступен long polling. При активном webhook или другом потребителе polling остановится.
+   Настройки webhook и ожидающие updates приложение не очищает.
+
+Пустые Telegram-параметры отключают polling, исходящую доставку и создание напоминаний.
+При ошибке синтаксиса Telegram-параметров daemon запускает Worker и логирует `telegram_invalid_configuration`.
+`check-config` отмечает такую конфигурацию ошибкой. Если Bot API отклоняет входящие запросы, daemon сохраняет работу
+Worker, Scheduler и DeliverySender. Состояние отправки каждого сообщения проверяется независимо.

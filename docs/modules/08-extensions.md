@@ -81,6 +81,8 @@ Read references/architecture.md before changing application architecture.
 
 `name` и `description` обязательны. Имя валидируется по стандарту и совпадает с именем каталога. `license`, `compatibility` и `metadata` опциональны. `allowed-tools` не расширяет grants. YAML обрабатывается безопасным парсером с проверкой ожидаемой структуры.
 
+Имя содержит от 1 до 64 строчных латинских букв, цифр и одиночных дефисов. Описание непустое и не длиннее 1024 символов. `license`, `compatibility` и `allowed-tools` задаются строками не длиннее 1024 символов, `metadata` — отображением строк в строки. Дублированные или неизвестные поля, пустые инструкции и некорректный frontmatter делают навык недоступным. Размер `SKILL.md` ограничен 256 КиБ.
+
 ### Progressive disclosure
 
 <picture>

@@ -35,6 +35,12 @@ mise run check-config
 development-базу с pgvector.
 
 `mise run serve` запускает daemon. `mise run chat` открывает CLI-клиент.
+Структурированные JSON Lines логи выводятся в `stderr`, поэтому диагностику можно фильтровать отдельно от CLI:
+
+```bash
+ASSISTANT_LOG_LEVEL=DEBUG mise run serve 2> >(jq .)
+```
+
 Состояние интеграций описано в [архитектуре реализации](docs/implementation.md).
 
 ## Telegram

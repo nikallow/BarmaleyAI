@@ -52,6 +52,16 @@ _NUMERIC_USER_RE = re.compile(r"^([0-9]+):([0-9]+)$")
 _MOUNTINFO_DEV_RE = re.compile(r"^[0-9]+:[0-9]+$")
 
 
+def _blocked_error_code(reason: str) -> str:
+    lowered = reason.lower()
+    if "leftover" in lowered:
+        return "docker_leftover_containers"
+    if "cleanup" in lowered:
+        return "cleanup_unconfirmed"
+
+    return "docker_runtime_blocked"
+
+
 @dataclass(frozen=True, slots=True)
 class ContainerLimits:
     cpus: float = 1.0
@@ -670,10 +680,16 @@ class DockerContainerRuntime:
     def available(self) -> bool:
         return not self._blocked and self._docker_host is not None
 
-    def mark_blocked(self, reason: str) -> None:
+    def mark_blocked(self, reason: str, *, error_code: str | None = None, leftover_count: int | None = None) -> None:
         self._blocked = True
         self._blocked_reason = reason
-        _log.error("docker_runtime_blocked", extra={"reason": reason})
+
+        code = error_code or _blocked_error_code(reason)
+        extra: dict[str, object] = {"error_code": code}
+        if leftover_count is not None:
+            extra["leftover_count"] = leftover_count
+
+        _log.error("docker_runtime_blocked", extra=extra)
 
     async def verify_ready(self, *, deadline: Deadline) -> None:
         if self._blocked:
@@ -709,7 +725,7 @@ class DockerContainerRuntime:
         leftovers = [name.strip() for name in ps_out.splitlines() if name.strip().startswith(self._container_prefix)]
         if leftovers:
             reason = f"Refusing to start with leftover containers: {', '.join(leftovers)}"
-            self.mark_blocked(reason)
+            self.mark_blocked(reason, error_code="docker_leftover_containers", leftover_count=len(leftovers))
             msg = "docker_leftover_containers"
             raise UnavailableError(msg, reason)
 
@@ -861,7 +877,7 @@ class DockerContainerRuntime:
 
         if not cleanup_result.confirmed:
             reason = f"Cleanup unconfirmed for container {container_name}: {cleanup_result.reason}"
-            self.mark_blocked(reason)
+            self.mark_blocked(reason, error_code="cleanup_unconfirmed")
 
             if isinstance(body_exc, asyncio.CancelledError):
                 return

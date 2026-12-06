@@ -3,18 +3,47 @@ import logging
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
-from typing import NoReturn
+from time import monotonic
+from typing import Literal, NoReturn
 
 from assistant.application.ports import EffectExecutor, TurnExecutor, WorkerQueue, WorkerStore
 from assistant.domain.errors import AssistantError, FatalExecutionError, PersistenceError
-from assistant.domain.identity import Authorization
+from assistant.domain.identity import Authorization, Channel
 from assistant.domain.json import encode_json
 from assistant.domain.tasks import ApplicationEvent, Job, TaskOutcome, TerminalStatus, TurnJob
 from assistant.domain.time import Deadline
 from assistant.domain.tools import OperationCancelledError
+from assistant.log_context import bind_log_context
 
 _log = logging.getLogger("assistant.worker")
 type _WorkerTask = asyncio.Task[TaskOutcome] | asyncio.Task[str]
+
+
+def _elapsed_ms(started_at: float) -> float:
+    return round((monotonic() - started_at) * 1000, 3)
+
+
+def _blocked_error_code(reason: str) -> str:
+    lowered = reason.lower()
+    if "leftover" in lowered:
+        return "leftover_containers"
+    if "cleanup" in lowered:
+        return "cleanup_unconfirmed"
+    if "shutdown" in lowered:
+        return "shutdown_budget_exceeded"
+
+    return "runtime_blocked"
+
+
+def _log_task_finished(
+    source: Channel, kind: Literal["turn", "effect"], status: TerminalStatus, duration_ms: float
+) -> None:
+    level = logging.ERROR if status == "uncertain" else (logging.WARNING if status == "failed" else logging.INFO)
+    _log.log(
+        level,
+        "task_finished",
+        extra={"source": source, "kind": kind, "status": status, "duration_ms": duration_ms},
+    )
 
 
 async def _cancel_and_wait(
@@ -90,7 +119,7 @@ class Worker:
 
     @staticmethod
     async def _hold_blocked(queue: WorkerQueue, reason: str) -> None:
-        _log.error("agent_worker_blocked", extra={"reason": reason})
+        _log.error("agent_worker_blocked", extra={"error_code": _blocked_error_code(reason)})
 
         while True:
             await queue.check_ownership()
@@ -99,7 +128,9 @@ class Worker:
 
     async def run(self) -> None:
         async with self._store.worker_guard() as queue:
+            _log.info("worker_started")
             await queue.recover()
+            _log.info("worker_recovery_completed")
 
             while True:
                 await queue.check_ownership()
@@ -116,7 +147,7 @@ class Worker:
 
     def _abort_unsafe_shutdown(self, reason: str) -> NoReturn:
         self._blocked_reason = reason
-        _log.critical("agent_worker_abort", extra={"reason": reason})
+        _log.critical("agent_worker_abort", extra={"error_code": "shutdown_budget_exceeded"})
         if self._abort_process is not None:
             self._abort_process(reason)
 
@@ -287,6 +318,8 @@ class Worker:
 
         if watcher in done:
             reason = watcher.result()
+            level = logging.WARNING if reason == "deadline_exceeded" else logging.INFO
+            _log.log(level, "task_interrupted", extra={"error_code": reason})
             outcome = await self._resolve_interrupted(
                 execution,
                 reason=reason,
@@ -356,28 +389,58 @@ class Worker:
             raise asyncio.CancelledError
 
     async def _run_job(self, queue: WorkerQueue, job: Job) -> None:
-        remaining = (job.execution_deadline_at - datetime.now(UTC)).total_seconds()
-        if remaining <= 0:
-            await self._store.finish(job.scope, TaskOutcome("failed", error_code="deadline_exceeded"))
-            return
+        kind: Literal["turn", "effect"] = "turn" if isinstance(job, TurnJob) else "effect"
+        started_at = monotonic()
 
-        deadline = Deadline.after(min(self._execution_seconds, remaining))
-        interrupted_events: list[ApplicationEvent] = []
-        execution = asyncio.create_task(self._execute(job, deadline, interrupted_events))
-        watcher = asyncio.create_task(self._watch(queue, job, deadline))
-        shutdown_deadline: Deadline | None = None
-        active_error: BaseException | None = None
+        with bind_log_context(task_id=job.scope.task_id, conversation_id=job.scope.conversation_id):
+            _log.info("task_started", extra={"source": job.source, "kind": kind})
 
-        try:
-            outcome, shutdown_deadline = await self._await_job_outcome(execution, watcher, interrupted_events)
-            self._check_blocked()
-            await queue.check_ownership()
-            await self._store.finish(job.scope, outcome)
-        except BaseException as exc:
-            active_error = exc
-            raise
-        finally:
-            self._check_blocked()
-            await self._cleanup_job_tasks(
-                execution, watcher, shutdown_deadline=shutdown_deadline, active_error=active_error
-            )
+            remaining = (job.execution_deadline_at - datetime.now(UTC)).total_seconds()
+            if remaining <= 0:
+                try:
+                    status = await self._store.finish(job.scope, TaskOutcome("failed", error_code="deadline_exceeded"))
+                except (PersistenceError, FatalExecutionError) as exc:
+                    _log.error(
+                        "task_aborted",
+                        extra={
+                            "source": job.source,
+                            "kind": kind,
+                            "error_code": exc.failure.code,
+                            "duration_ms": _elapsed_ms(started_at),
+                        },
+                    )
+                    raise
+                _log_task_finished(job.source, kind, status, _elapsed_ms(started_at))
+                return
+
+            deadline = Deadline.after(min(self._execution_seconds, remaining))
+            interrupted_events: list[ApplicationEvent] = []
+            execution = asyncio.create_task(self._execute(job, deadline, interrupted_events))
+            watcher = asyncio.create_task(self._watch(queue, job, deadline))
+            shutdown_deadline: Deadline | None = None
+            active_error: BaseException | None = None
+
+            try:
+                outcome, shutdown_deadline = await self._await_job_outcome(execution, watcher, interrupted_events)
+                self._check_blocked()
+                await queue.check_ownership()
+                status = await self._store.finish(job.scope, outcome)
+                _log_task_finished(job.source, kind, status, _elapsed_ms(started_at))
+            except BaseException as exc:
+                active_error = exc
+                if isinstance(exc, (PersistenceError, FatalExecutionError)):
+                    _log.error(
+                        "task_aborted",
+                        extra={
+                            "source": job.source,
+                            "kind": kind,
+                            "error_code": exc.failure.code,
+                            "duration_ms": _elapsed_ms(started_at),
+                        },
+                    )
+                raise
+            finally:
+                self._check_blocked()
+                await self._cleanup_job_tasks(
+                    execution, watcher, shutdown_deadline=shutdown_deadline, active_error=active_error
+                )

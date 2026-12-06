@@ -38,7 +38,7 @@ def _polling_refusal(error: AssistantError) -> TelegramPollingStoppedError:
 
 async def _backoff(error: TelegramUnavailableError | PersistenceError, delay: int) -> int:
     event = "telegram_checkpoint_retry" if isinstance(error, PersistenceError) else "telegram_polling_retry"
-    _log.warning(event, extra={"reason": error.failure.code})
+    _log.warning(event, extra={"error_code": error.failure.code})
     retry_after = error.retry_after if isinstance(error, TelegramUnavailableError) else None
     await sleep(max(delay, retry_after or 0))
 
@@ -110,7 +110,10 @@ class TelegramPoller:
                     raise _polling_refusal(error) from None
 
                 limit = max(1, limit // 2)
-                _log.warning("telegram_polling_batch_reduced", extra={"reason": f"limit={limit}"})
+                _log.warning(
+                    "telegram_polling_batch_reduced",
+                    extra={"error_code": "telegram_response_too_large", "batch_limit": limit},
+                )
                 continue
             except AssistantError as error:
                 if not _is_api_rejection(error):
@@ -199,7 +202,10 @@ class TelegramPoller:
             if reply is not None:
                 result = await self._replies.send_reply(reply, deadline=Deadline.after(_REPLY_BUDGET))
                 if result.status != "sent":
-                    _log.warning("telegram_reply_failed", extra={"reason": result.error_code})
+                    _log.warning(
+                        "telegram_reply_failed",
+                        extra={"status": result.status, "error_code": result.error_code},
+                    )
 
         return None
 
@@ -210,4 +216,4 @@ class TelegramPoller:
             if not _is_api_rejection(error):
                 raise
 
-            _log.warning("telegram_callback_answer_failed", extra={"reason": error.failure.code})
+            _log.warning("telegram_callback_answer_failed", extra={"error_code": error.failure.code})

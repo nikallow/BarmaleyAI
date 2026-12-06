@@ -100,6 +100,8 @@ Shell выбирается при запуске: `bash` или `pwsh`. Обра
 | Telegram | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_USER_ID`, `TELEGRAM_CHAT_ID` |
 | Наблюдаемость | `ASSISTANT_LOG_LEVEL`, `OTEL_EXPORTER_OTLP_ENDPOINT` |
 
+`ASSISTANT_LOG_LEVEL` задаёт уровень структурированных JSON Lines логов в `stderr` (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`, по умолчанию `INFO`), не смешивая диагностику с пользовательским выводом CLI в `stdout`. Переменная `OTEL_EXPORTER_OTLP_ENDPOINT` зарезервирована для последующего этапа OpenTelemetry-трассировки.
+
 Context window задаётся оператором по фактической модели. Embedding alias и space задаются вместе или оба остаются пустыми. Space должен однозначно определять совместимость векторов, включая размерность и ревизию модели. В отдельной конфигурации LiteLLM добавляется маршрут embeddings только после проверки API. Команда check-config проверяет синтаксис настроек, а не доступность внешних сервисов.
 
 ## Telegram

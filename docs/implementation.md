@@ -20,6 +20,7 @@
 │   ├── __main__.py
 │   ├── bootstrap.py
 │   ├── config.py
+│   ├── log_context.py
 │   ├── domain/
 │   ├── application/
 │   ├── agent/
@@ -31,6 +32,7 @@
 │       ├── litellm/
 │       ├── docker/
 │       ├── telegram/
+│       ├── telemetry/
 │       └── local_lock.py
 └── tests/
     ├── unit/
@@ -66,7 +68,7 @@ infrastructure.telegram → channels.telegram.models, channels.telegram.ports
 
 </details>
 
-Границы проверяются тестом `tests/architecture/test_imports.py`. Импорты внутри пакета допустимы. Внешние клиенты остаются в infrastructure. Конкретные реализации не импортируются из Agent Core, Application Service и Tool System.
+Границы проверяются тестом `tests/architecture/test_imports.py`. Импорты внутри пакета допустимы. Внешние клиенты остаются в infrastructure. Конкретные реализации не импортируются из Agent Core, Application Service и Tool System. Для сквозной корреляции логов прикладным пакетам, кроме `domain`, точечно разрешён импорт `assistant.log_context`, который зависит только от стандартной библиотеки.
 
 ## Предметные типы
 
@@ -109,6 +111,7 @@ infrastructure.telegram → channels.telegram.models, channels.telegram.ports
 | `PostgresPool`, `PostgresStore` | Асинхронный пул, соединения с `DictRow` и транзакционная реализация всех store-контрактов |
 | `DockerContainerRuntime`, `DockerWorkspaceBackend`, `DockerMCPRuntime` | Изолированный запуск одноразовых Docker-контейнеров для workspace, shell и MCP stdio |
 | `UnavailableWorkspace`, `UnavailableExtensions` | Явно отключённые адаптеры. Не публикуют неработающие инструменты |
+| `LogContext`, `JsonFormatter`, `configure_logging` | Корреляция на `ContextVar` и настройка JSON Lines логирования в `stderr` с подготовкой под `trace_id` и `span_id` |
 
 Scope, Deadline, Transcript и результаты операций передаются как данные. Сетевые клиенты и пул создаются один раз на время жизни процесса. Изолированный MCP-контейнер и файловый контейнер не переиспользуются между операциями.
 

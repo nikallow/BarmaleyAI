@@ -35,7 +35,14 @@ def _timeout_error() -> TelegramUnavailableError:
 class TelegramTransport:
     def __init__(self, token: str, chat_id: int, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
         # HTTPX logs the URL and HTTP Core traces exceptions and headers for this HTTP/1.1 client.
-        for logger in ("httpx", "httpcore.connection", "httpcore.http11"):
+        for logger in (
+            "httpx",
+            "httpcore",
+            "httpcore.connection",
+            "httpcore.http11",
+            "httpcore.http2",
+            "httpcore.proxy",
+        ):
             logging.getLogger(logger).addFilter(_log_filter)
 
         self._chat_id = chat_id

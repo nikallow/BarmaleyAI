@@ -103,7 +103,7 @@ def _patch_storage_and_runtime(monkeypatch: pytest.MonkeyPatch, probe: _DaemonPr
     checkpoint = (uuid4(), None, None, datetime.now(UTC))
     advance = AsyncMock()
 
-    monkeypatch.setattr(bootstrap, "_configure_logging", lambda _level: None)
+    monkeypatch.setattr(bootstrap, "configure_logging", lambda _level: None)
     monkeypatch.setattr(bootstrap.PostgresPool, "open", AsyncMock())
     monkeypatch.setattr(bootstrap.PostgresPool, "close", AsyncMock())
     monkeypatch.setattr(bootstrap.LiteLLMGateway, "close", AsyncMock())

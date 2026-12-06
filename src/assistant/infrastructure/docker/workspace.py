@@ -508,25 +508,47 @@ class _WorkspaceContainer:
 
         if task.cancelled():
             reason = "Cleanup task was cancelled before confirmation."
-            self._runtime.mark_blocked(f"Cleanup unconfirmed for container {self._name}: {reason}")
-            _log.error("container_cleanup_failed", extra={"reason": f"{self._name}: {reason}"})
+            self._runtime.mark_blocked(
+                f"Cleanup unconfirmed for container {self._name}: {reason}",
+                error_code="cleanup_cancelled",
+            )
+            _log.error(
+                "container_cleanup_failed",
+                extra={"cleanup": "unconfirmed", "error_code": "cleanup_cancelled"},
+            )
             return "unconfirmed", cancelled
 
         exc = task.exception()
         if exc is not None:
             if not isinstance(exc, Exception):
-                self._runtime.mark_blocked(f"Cleanup interrupted for container {self._name}: {type(exc).__name__}")
+                self._runtime.mark_blocked(
+                    f"Cleanup interrupted for container {self._name}: {type(exc).__name__}",
+                    error_code="cleanup_cancelled",
+                )
                 raise exc
             reason = f"{type(exc).__name__}: {exc}"
-            self._runtime.mark_blocked(f"Cleanup unconfirmed for container {self._name}: {reason}")
-            _log.error("container_cleanup_failed", extra={"reason": f"{self._name}: {reason}"})
+            self._runtime.mark_blocked(
+                f"Cleanup unconfirmed for container {self._name}: {reason}",
+                error_code="cleanup_error",
+            )
+            _log.error(
+                "container_cleanup_failed",
+                extra={"cleanup": "unconfirmed", "error_code": "cleanup_error"},
+            )
             return "unconfirmed", cancelled
 
         result = task.result()
         if result.confirmed:
             return "confirmed", cancelled
 
-        self._runtime.mark_blocked(f"Cleanup unconfirmed for container {self._name}: {result.reason}")
+        self._runtime.mark_blocked(
+            f"Cleanup unconfirmed for container {self._name}: {result.reason}",
+            error_code="cleanup_unconfirmed",
+        )
+        _log.error(
+            "container_cleanup_failed",
+            extra={"cleanup": "unconfirmed", "error_code": "cleanup_unconfirmed"},
+        )
         return "unconfirmed", cancelled
 
     @staticmethod

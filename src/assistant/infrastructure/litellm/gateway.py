@@ -1,5 +1,8 @@
 import asyncio
+import logging
 from collections.abc import Sequence
+from contextvars import ContextVar
+from time import monotonic
 
 import httpx
 
@@ -8,6 +11,17 @@ from assistant.domain.json import Json, Object, object_value, parse_json
 from assistant.domain.memory import Embedding
 from assistant.domain.messages import AssistantMessage, ModelResponse, ToolCall, Usage
 from assistant.domain.time import Deadline
+
+_log = logging.getLogger(__name__)
+_gateway_request = ContextVar("litellm_request", default=False)
+
+
+def _log_filter(_record: logging.LogRecord) -> bool:
+    return not _gateway_request.get()
+
+
+def _elapsed_ms(started_at: float) -> float:
+    return round((monotonic() - started_at) * 1000, 3)
 
 
 def _object(value: Json) -> Object:
@@ -91,6 +105,14 @@ def parse_chat(data: Object) -> ModelResponse:
         raise ProtocolError(msg, "Invalid chat completion wire format") from exc
 
 
+def _parse_embedding(data: Object, space: str) -> Embedding:
+    try:
+        return _parse_embedding_payload(data, space)
+    except (KeyError, TypeError, ValueError) as exc:
+        msg = "invalid_embedding"
+        raise ProtocolError(msg, "Invalid embedding wire format") from exc
+
+
 def _parse_embedding_payload(data: Object, space: str) -> Embedding:
     entries = _list(data["data"])
     if len(entries) != 1:
@@ -135,6 +157,16 @@ async def _read_gateway_response(response: httpx.Response) -> bytearray:
 
 class LiteLLMGateway:
     def __init__(self, base_url: str, api_key: str, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        for logger_name in (
+            "httpx",
+            "httpcore",
+            "httpcore.connection",
+            "httpcore.http11",
+            "httpcore.http2",
+            "httpcore.proxy",
+        ):
+            logging.getLogger(logger_name).addFilter(_log_filter)
+
         root = base_url.rstrip("/").removesuffix("/v1")
         self._client = httpx.AsyncClient(
             base_url=root,
@@ -148,6 +180,7 @@ class LiteLLMGateway:
         await self._client.aclose()
 
     async def _post(self, path: str, data: Object, deadline: Deadline) -> Object:
+        context = _gateway_request.set(True)
         try:
             async with asyncio.timeout(deadline.require()), self._client.stream("POST", path, json=data) as response:
                 body = await _read_gateway_response(response)
@@ -158,6 +191,8 @@ class LiteLLMGateway:
         except (TypeError, ValueError) as exc:
             msg = "invalid_model_response"
             raise ProtocolError(msg, "Invalid gateway response") from exc
+        finally:
+            _gateway_request.reset(context)
 
     async def complete(
         self,
@@ -168,11 +203,41 @@ class LiteLLMGateway:
         max_output: int,
         deadline: Deadline,
     ) -> ModelResponse:
+        started_at = monotonic()
+        _log.debug("model_request_started", extra={"operation": "chat", "model": model})
+
         data: Object = {"model": model, "messages": list(messages), "max_tokens": max_output, "stream": False}
         if tools:
             data["tools"] = list(tools)
 
-        return parse_chat(await self._post("/v1/chat/completions", data, deadline.limit(90)))
+        try:
+            response = parse_chat(await self._post("/v1/chat/completions", data, deadline.limit(90)))
+        except AssistantError as exc:
+            _log.warning(
+                "model_request_failed",
+                extra={
+                    "operation": "chat",
+                    "model": model,
+                    "status": "failed",
+                    "error_code": exc.failure.code,
+                    "duration_ms": _elapsed_ms(started_at),
+                },
+            )
+            raise
+
+        extra: dict[str, object] = {
+            "operation": "chat",
+            "model": model,
+            "status": "ok",
+            "duration_ms": _elapsed_ms(started_at),
+        }
+        if response.usage.input_tokens is not None:
+            extra["input_tokens"] = response.usage.input_tokens
+        if response.usage.output_tokens is not None:
+            extra["output_tokens"] = response.usage.output_tokens
+        _log.info("model_request_finished", extra=extra)
+
+        return response
 
     async def count_tokens(
         self,
@@ -182,24 +247,72 @@ class LiteLLMGateway:
         model: str,
         deadline: Deadline,
     ) -> int:
+        started_at = monotonic()
+        _log.debug("model_request_started", extra={"operation": "token_count", "model": model})
+
         data: Object = {"model": model, "messages": list(messages)}
         if tools:
             data["tools"] = list(tools)
 
-        result = await self._post("/utils/token_counter", data, deadline.limit(15))
+        try:
+            result = await self._post("/utils/token_counter", data, deadline.limit(15))
 
-        count = result.get("total_tokens")
-        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
-            msg = "token_counter_unavailable"
-            raise ProtocolError(msg, "Invalid token count response")
+            count = result.get("total_tokens")
+            if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+                msg = "token_counter_unavailable"
+                raise ProtocolError(msg, "Invalid token count response")
+        except AssistantError as exc:
+            _log.warning(
+                "model_request_failed",
+                extra={
+                    "operation": "token_count",
+                    "model": model,
+                    "status": "failed",
+                    "error_code": exc.failure.code,
+                    "duration_ms": _elapsed_ms(started_at),
+                },
+            )
+            raise
 
+        _log.info(
+            "model_request_finished",
+            extra={
+                "operation": "token_count",
+                "model": model,
+                "status": "ok",
+                "token_count": count,
+                "duration_ms": _elapsed_ms(started_at),
+            },
+        )
         return count
 
     async def embed(self, *, text: str, model: str, space: str, deadline: Deadline) -> Embedding:
-        data = await self._post("/v1/embeddings", {"model": model, "input": [text]}, deadline.limit(15))
+        started_at = monotonic()
+        _log.debug("model_request_started", extra={"operation": "embedding", "model": model})
 
         try:
-            return _parse_embedding_payload(data, space)
-        except (KeyError, TypeError, ValueError) as exc:
-            msg = "invalid_embedding"
-            raise ProtocolError(msg, "Invalid embedding wire format") from exc
+            data = await self._post("/v1/embeddings", {"model": model, "input": [text]}, deadline.limit(15))
+            embedding = _parse_embedding(data, space)
+        except AssistantError as exc:
+            _log.warning(
+                "model_request_failed",
+                extra={
+                    "operation": "embedding",
+                    "model": model,
+                    "status": "failed",
+                    "error_code": exc.failure.code,
+                    "duration_ms": _elapsed_ms(started_at),
+                },
+            )
+            raise
+
+        _log.info(
+            "model_request_finished",
+            extra={
+                "operation": "embedding",
+                "model": model,
+                "status": "ok",
+                "duration_ms": _elapsed_ms(started_at),
+            },
+        )
+        return embedding

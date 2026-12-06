@@ -178,7 +178,10 @@ class DockerMCPRuntime:
             reason = f"Refusing to start with leftover MCP containers: {', '.join(leftovers)}"
             self._blocked = True
             self._blocked_reason = reason
-            _log.error("mcp_leftover_containers", extra={"reason": reason})
+            _log.error(
+                "mcp_leftover_containers",
+                extra={"error_code": "mcp_leftover_containers", "leftover_count": len(leftovers)},
+            )
             msg = "mcp_leftover_containers"
             raise UnavailableError(msg, reason)
 
@@ -333,7 +336,7 @@ class DockerMCPRuntime:
             reason = f"Cleanup unconfirmed for MCP container {container_name}: {cleanup_result.reason}"
             self._blocked = True
             self._blocked_reason = reason
-            _log.error("mcp_cleanup_unconfirmed", extra={"reason": reason})
+            _log.error("mcp_cleanup_unconfirmed", extra={"cleanup": "unconfirmed", "error_code": "cleanup_unconfirmed"})
 
             if isinstance(body_exc, asyncio.CancelledError):
                 return

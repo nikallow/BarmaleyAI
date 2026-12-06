@@ -6,10 +6,9 @@ import signal
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
-from json import dumps
 from time import monotonic
 from types import FrameType
-from typing import NoReturn, override
+from typing import NoReturn
 
 from assistant.agent.context import ContextBuilder
 from assistant.agent.loop import AgentLoop
@@ -35,6 +34,7 @@ from assistant.infrastructure.local_lock import daemon_lock
 from assistant.infrastructure.postgres.pool import PostgresPool
 from assistant.infrastructure.postgres.store import PostgresStore
 from assistant.infrastructure.telegram.transport import TelegramTransport
+from assistant.infrastructure.telemetry.logging import configure_logging
 from assistant.tools.dispatcher import ToolDispatcher
 
 _log = logging.getLogger("assistant.bootstrap")
@@ -76,28 +76,17 @@ class _DaemonWatchdog:
                 return
 
 
-class _JsonFormatter(logging.Formatter):
-    @override
-    def format(self, record: logging.LogRecord) -> str:
-        fields: dict[str, object] = {"level": record.levelname, "event": record.msg}
-        for key in ("task_id", "source", "kind", "status", "recovered_count", "reason"):
-            if key in record.__dict__:
-                fields[key] = record.__dict__[key]
+def _safe_exception_code(exc: OSError | RuntimeError | ValueError) -> str:
+    if isinstance(exc, OSError):
+        return "os_error"
+    if isinstance(exc, RuntimeError):
+        return "runtime_error"
 
-        return dumps(fields)
+    return "invalid_value"
 
 
-def _configure_logging(level_name: str) -> None:
-    level = getattr(logging, level_name, logging.INFO)
-    handler = logging.StreamHandler()
-    handler.addFilter(logging.Filter("assistant"))
-    handler.setFormatter(_JsonFormatter())
-
-    logging.basicConfig(level=level, handlers=[handler], force=True)
-
-
-def _abort_process(reason: str) -> NoReturn:
-    _log.critical("daemon_abort", extra={"reason": reason})
+def _abort_process(_reason: str) -> NoReturn:
+    _log.critical("daemon_abort", extra={"error_code": "shutdown_budget_exceeded"})
     sys.stderr.flush()
     sys.stdout.flush()
     os._exit(1)
@@ -130,6 +119,7 @@ async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatch
     )
 
     try:
+        _log.info("daemon_starting")
         with watchdog.limit(_SHUTDOWN_GRACE_SECONDS + 5):
             await pool.open()
             try:
@@ -137,7 +127,7 @@ async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatch
             except UnavailableError as exc:
                 if not runtime.is_blocked:
                     raise
-                _log.error("agent_worker_blocked", extra={"reason": exc.failure.message})
+                _log.error("agent_worker_blocked", extra={"error_code": exc.failure.code})
 
         chat_id = settings.telegram.chat_id if settings.telegram is not None else None
         store = PostgresStore(pool, settings.database_url, telegram_chat_id=chat_id)
@@ -173,6 +163,7 @@ async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatch
         )
 
         telegram = _telegram_services(settings, store, gateway, telegram_transport)
+        _log.info("daemon_ready", extra={"status": "degraded" if runtime.is_blocked else "ready"})
         await _run_services(worker, store, telegram, stop=stop, watchdog=watchdog)
     finally:
         with watchdog.limit(_SHUTDOWN_GRACE_SECONDS):
@@ -180,6 +171,7 @@ async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatch
             if telegram_transport is not None:
                 await telegram_transport.close()
             await pool.close()
+        _log.info("daemon_stopped")
 
 
 def _telegram_services(
@@ -208,7 +200,7 @@ async def _supervise_telegram(poller: TelegramPoller, stop: asyncio.Event) -> No
     try:
         await poller.run()
     except TelegramPollingStoppedError as error:
-        _log.warning("telegram_polling_stopped", extra={"reason": error.failure.code})
+        _log.warning("telegram_polling_stopped", extra={"error_code": error.failure.code})
         await stop.wait()
     else:
         msg = "Telegram poller returned unexpectedly"
@@ -257,6 +249,8 @@ async def _shutdown_services(
     primary_error: BaseException | None,
     watchdog: _DaemonWatchdog,
 ) -> None:
+    _log.info("daemon_stopping")
+
     with watchdog.limit(_SHUTDOWN_GRACE_SECONDS):
         for task in tasks:
             if not task.done():
@@ -267,8 +261,8 @@ async def _shutdown_services(
     critical_error: BaseException | None = None
     for task, result in zip(tasks, results, strict=True):
         if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
-            reason = result.failure.code if isinstance(result, AssistantError) else type(result).__name__
-            _log.error("service_shutdown_error", extra={"reason": f"{task.get_name()}: {reason}"})
+            code = result.failure.code if isinstance(result, AssistantError) else "unexpected_error"
+            _log.error("service_shutdown_error", extra={"service": task.get_name(), "error_code": code})
             if critical_error is None and isinstance(result, (PersistenceError, FatalExecutionError)):
                 critical_error = result
 
@@ -348,9 +342,9 @@ def main() -> int:
         sys.stdout.write("Configuration syntax is valid. External services have not been checked.\n")
         return 0
 
-    _configure_logging(settings.log_level)
+    configure_logging(settings.log_level)
     if settings.telegram_configuration_invalid:
-        _log.warning("telegram_disabled", extra={"reason": "telegram_invalid_configuration"})
+        _log.warning("telegram_disabled", extra={"error_code": "telegram_invalid_configuration"})
 
     try:
         if command == "serve":
@@ -358,12 +352,12 @@ def main() -> int:
         else:
             _run_chat(settings)
     except AssistantError as exc:
-        _log.error("application_failed", extra={"reason": f"{exc.failure.code}: {exc.failure.message}"})
+        _log.error("application_failed", extra={"error_code": exc.failure.code})
         return 1
     except KeyboardInterrupt:
         return 130
     except (OSError, RuntimeError, ValueError) as exc:
-        _log.error("application_failed", extra={"reason": str(exc)})
+        _log.error("application_failed", extra={"error_code": _safe_exception_code(exc)})
         return 1
 
     return 0

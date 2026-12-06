@@ -1,7 +1,10 @@
 import asyncio
+import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import override
 from uuid import UUID, uuid4
 
 import pytest
@@ -28,9 +31,11 @@ from assistant.domain.tasks import EffectJob, Job, Proposal, TaskOutcome, Termin
 from assistant.domain.time import Deadline
 from assistant.domain.tools import (
     ApprovedResult,
+    CleanupStatus,
     EffectIntent,
     EffectObservation,
     KnownEffectStatus,
+    OperationCancelledError,
     OperationResult,
     ToolResult,
     WorkspaceRequest,
@@ -74,6 +79,7 @@ class _FakeQueue:
         self._lose_after = lose_ownership_after
         self.ownership_checks = 0
         self.recovered = 0
+        self.expired_checks = 0
         self.claimed: list[int] = []
 
     async def check_ownership(self) -> None:
@@ -84,6 +90,9 @@ class _FakeQueue:
 
     async def recover(self) -> None:
         self.recovered += 1
+
+    async def expire_queued(self) -> None:
+        self.expired_checks += 1
 
     async def claim(self, *, execution_seconds: float) -> Job | None:
         _ = execution_seconds
@@ -230,6 +239,7 @@ def test_worker_blocked_at_startup_keeps_scheduler_and_delivery_running() -> Non
             assert delivered.is_set()
             assert store.guard_held is True
             assert store.queue.recovered == 1
+            assert store.queue.expired_checks >= 1
             assert store.queue.claimed == []
             assert worker.blocked_reason is not None
             assert "leftover" in worker.blocked_reason
@@ -706,3 +716,343 @@ def test_agent_loop_stops_immediately_on_persistence_error() -> None:
 
     assert gateway.calls == 1
     assert dispatcher.invoked == ["first_tool"]
+
+
+class _CountingJournal(_StubJournal):
+    def __init__(self) -> None:
+        super().__init__()
+        self.recorded: list[tuple[UUID, KnownEffectStatus, Object]] = []
+
+    @override
+    async def record_outcome(self, effect_id: UUID, status: KnownEffectStatus, result: Object) -> None:
+        self.recorded.append((effect_id, status, result))
+        await super().record_outcome(effect_id, status, result)
+
+
+class _CustomWorkspace(_StubWorkspace):
+    def __init__(
+        self,
+        *,
+        call_observe: bool = True,
+        observed_effect: EffectObservation | None = None,
+        returned_effect: EffectObservation | None = None,
+    ) -> None:
+        super().__init__()
+        self._call_observe = call_observe
+        self._observed_effect = observed_effect
+        self._returned_effect = returned_effect
+
+    @override
+    async def execute(
+        self,
+        scope: Scope,
+        request: WorkspaceRequest,
+        *,
+        deadline: Deadline,
+        observe: EffectObserver | None = None,
+    ) -> OperationResult:
+        _ = (scope, request, deadline)
+        self.executed += 1
+        res_obj: Object = {"path": "notes.txt", "version": "sha256:new"}
+        obs = self._observed_effect or EffectObservation("succeeded", res_obj)
+        ret = self._returned_effect or obs
+
+        if self._call_observe and observe is not None:
+            await observe(obs.status, obs.result)
+
+        return OperationResult("ok", ret.result, effect=ret, cleanup="confirmed")
+
+
+def test_dispatcher_records_outcome_once_handles_early_fallback_and_rejects_divergence() -> None:
+    scope = _scope(1)
+    deadline = Deadline.after(10)
+
+    # 1. Normal path with observer records outcome exactly once (no redundant second write).
+    journal_once = _CountingJournal()
+    dispatcher_once = ToolDispatcher(
+        _CustomWorkspace(call_observe=True),
+        UnavailableExtensions(),
+        _StubReminders(),
+        _StubProposalStore(),
+        journal_once,
+    )
+
+    res = asyncio.run(dispatcher_once.execute_approved(scope, _proposal(scope), deadline=deadline))
+
+    assert res.effect.status == "succeeded"
+    assert len(journal_once.recorded) == 1
+
+    # 2. Early return before container start (observer not called) records outcome via fallback once.
+    early_err = EffectObservation("failed", {"code": "unavailable", "message": "Workspace blocked"})
+    journal_early = _CountingJournal()
+    dispatcher_early = ToolDispatcher(
+        _CustomWorkspace(call_observe=False, returned_effect=early_err),
+        UnavailableExtensions(),
+        _StubReminders(),
+        _StubProposalStore(),
+        journal_early,
+    )
+
+    res_early = asyncio.run(dispatcher_early.execute_approved(scope, _proposal(scope), deadline=deadline))
+
+    assert res_early.effect.status == "failed"
+    assert len(journal_early.recorded) == 1
+    assert journal_early.recorded[0][1] == "failed"
+
+    divergent_ret = EffectObservation("failed", {"code": "mismatch", "message": "Different"})
+    journal_div = _CountingJournal()
+    dispatcher_div = ToolDispatcher(
+        _CustomWorkspace(call_observe=True, returned_effect=divergent_ret),
+        UnavailableExtensions(),
+        _StubReminders(),
+        _StubProposalStore(),
+        journal_div,
+    )
+
+    with pytest.raises(FatalExecutionError, match="differs from observed"):
+        asyncio.run(dispatcher_div.execute_approved(scope, _proposal(scope), deadline=deadline))
+
+    assert len(journal_div.recorded) == 1
+
+
+def test_worker_shutdown_budget_exhaustion_blocks_without_finishing_task() -> None:
+    scope = _scope(1)
+    job = TurnJob(scope, "cli", "stuck", datetime.now(UTC) + timedelta(minutes=5))
+    store = _FakeWorkerStore([job], cancel_tasks={1})
+    release_stuck = asyncio.Event()
+
+    async def _stubborn_turn() -> TurnResult:
+        while not release_stuck.is_set():
+            try:
+                await release_stuck.wait()
+            except asyncio.CancelledError:
+                continue
+        return TurnResult(Transcript((TextMessage("user", "stuck"), AssistantMessage("late"))))
+
+    async def _run() -> None:
+        worker = Worker(
+            store,
+            _StubTurnExecutor(_stubborn_turn),
+            _StubEffectExecutor(AssertionError("unused")),
+            owner_id="owner-1",
+            authorization=_AUTH,
+            shutdown_seconds=0.15,
+        )
+
+        try:
+            with pytest.raises(FatalExecutionError, match="shutdown budget"):
+                await worker.run()
+
+            assert worker.blocked_reason is not None
+            assert store.finished == []
+        finally:
+            release_stuck.set()
+            await asyncio.sleep(0)
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("cancel_mode", ["internal", "external"])
+def test_worker_shutdown_budget_exhaustion_aborts_before_releasing_guard(tmp_path: Path, cancel_mode: str) -> None:
+    marker_path = tmp_path / f"abort_{cancel_mode}.log"
+    child_script = f"""
+import asyncio, os
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import uuid4
+from assistant.application.worker import Worker
+from assistant.domain.identity import Authorization, Scope
+from assistant.domain.tasks import TaskOutcome, TurnJob
+
+MARKER = Path({str(marker_path)!r})
+AUTH = Authorization("ws-1", frozenset(), "1", "1")
+SCOPE = Scope("owner-1", uuid4(), 1, AUTH)
+JOB = TurnJob(SCOPE, "cli", "stuck", datetime.now(UTC) + timedelta(minutes=5))
+STARTED = asyncio.Event()
+
+class Queue:
+    def __init__(self):
+        self.claimed = False
+    async def check_ownership(self):
+        return None
+    async def recover(self):
+        return None
+    async def expire_queued(self):
+        return None
+    async def claim(self, *, execution_seconds):
+        if self.claimed:
+            return None
+        self.claimed = True
+        return JOB
+
+class Store:
+    @asynccontextmanager
+    async def worker_guard(self):
+        try:
+            yield Queue()
+        finally:
+            with MARKER.open("a", encoding="utf-8") as fh:
+                fh.write("guard_released\\n")
+    async def cancel_requested(self, scope):
+        return {cancel_mode == "internal"!r}
+    async def finish(self, scope, outcome):
+        with MARKER.open("a", encoding="utf-8") as fh:
+            fh.write("finish_called\\n")
+        return outcome.status
+
+class StubbornTurn:
+    async def run(self, scope, text, *, deadline):
+        STARTED.set()
+        while True:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                continue
+
+class UnusedEffect:
+    async def execute_approved(self, scope, proposal, *, deadline):
+        raise AssertionError("unused")
+
+def abort(reason):
+    with MARKER.open("a", encoding="utf-8") as fh:
+        fh.write("aborted\\n")
+    os._exit(42)
+
+async def main():
+    worker = Worker(
+        Store(),
+        StubbornTurn(),
+        UnusedEffect(),
+        owner_id="owner-1",
+        authorization=AUTH,
+        shutdown_seconds=0.15,
+        abort_process=abort,
+    )
+    task = asyncio.create_task(worker.run())
+    if {cancel_mode == "external"!r}:
+        await STARTED.wait()
+        task.cancel()
+    await task
+
+asyncio.run(main())
+"""
+
+    async def _run_child() -> int:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            child_script,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        assert proc.returncode is not None, stderr.decode("utf-8", errors="replace")
+        return proc.returncode
+
+    rc = asyncio.run(_run_child())
+
+    assert rc == 42
+    assert marker_path.read_text(encoding="utf-8").splitlines() == ["aborted"]
+
+
+def test_worker_external_cancel_propagates_observer_persistence_error() -> None:
+    scope = _scope(1)
+    job = EffectJob(scope, "cli", _proposal(scope), datetime.now(UTC) + timedelta(minutes=5))
+    store = _FakeWorkerStore([job])
+    started = asyncio.Event()
+    release_error = asyncio.Event()
+
+    async def _effect_failing_observer_on_cancel() -> ApprovedResult:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await release_error.wait()
+            msg = "store_unavailable"
+            raise PersistenceError(msg, "observer failed during external cancel")
+        msg = "unreachable"
+        raise AssertionError(msg)
+
+    async def _run() -> None:
+        worker = Worker(
+            store,
+            _StubTurnExecutor(AssertionError("unused")),
+            _StubEffectExecutor(_effect_failing_observer_on_cancel),
+            owner_id="owner-1",
+            authorization=_AUTH,
+        )
+        worker_task = asyncio.create_task(worker.run())
+        await started.wait()
+        worker_task.cancel()
+        release_error.set()
+
+        with pytest.raises(PersistenceError, match="observer failed during external cancel"):
+            await worker_task
+
+        assert store.finished == []
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("cleanup_status", "expected_error"), [("confirmed", "cancelled"), ("unconfirmed", "cleanup_unconfirmed")]
+)
+def test_worker_preserves_cleanup_outcome_on_cancelled_effect(
+    cleanup_status: CleanupStatus, expected_error: str
+) -> None:
+    scope = _scope(1)
+    proposal = _proposal(scope)
+    job = EffectJob(scope, "cli", proposal, datetime.now(UTC) + timedelta(minutes=5))
+    store = _FakeWorkerStore([job], cancel_tasks={1})
+    res_obj: Object = {"path": "notes.txt", "version": "sha256:new"}
+    finished_event = asyncio.Event()
+
+    async def _cancelled_effect() -> ApprovedResult:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            result = OperationResult(
+                "ok", res_obj, effect=EffectObservation("succeeded", res_obj), cleanup=cleanup_status
+            )
+            raise OperationCancelledError(result) from None
+        msg = "unreachable"
+        raise AssertionError(msg)
+
+    class _SignalingStore(_FakeWorkerStore):
+        @override
+        async def finish(self, scope: Scope, outcome: TaskOutcome) -> TerminalStatus:
+            status = await super().finish(scope, outcome)
+            finished_event.set()
+            return status
+
+    sig_store = _SignalingStore([job], cancel_tasks={1})
+    _ = store
+
+    async def _run() -> None:
+        worker = Worker(
+            sig_store,
+            _StubTurnExecutor(AssertionError("unused")),
+            _StubEffectExecutor(_cancelled_effect),
+            owner_id="owner-1",
+            authorization=_AUTH,
+        )
+        worker_task = asyncio.create_task(worker.run())
+        try:
+            await asyncio.wait_for(finished_event.wait(), timeout=5.0)
+            assert len(sig_store.finished) == 1
+            _, outcome = sig_store.finished[0]
+
+            assert outcome.status == "cancelled"
+            assert outcome.error_code == expected_error
+            assert len(outcome.events) == 1
+            assert outcome.events[0].name == "effect_result"
+            assert outcome.events[0].data["proposal_id"] == str(proposal.id)
+            assert outcome.events[0].data["effect"] == "succeeded"
+            assert outcome.events[0].data["cleanup"] == cleanup_status
+            assert (worker.blocked_reason is not None) is (cleanup_status == "unconfirmed")
+        finally:
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
+
+    asyncio.run(_run())

@@ -13,7 +13,8 @@ RETURNING t.*
 """
 
 EXPIRE_QUEUED = """
-SELECT id FROM tasks WHERE status = 'queued' AND queue_expires_at <= clock_timestamp()
+SELECT id, conversation_id, owner_id, source FROM tasks
+WHERE status = 'queued' AND queue_expires_at <= clock_timestamp()
 ORDER BY id FOR UPDATE
 """
 
@@ -64,6 +65,19 @@ WHERE id = %(effect_id)s AND status = 'pending' RETURNING id
 
 UNRESOLVED_EFFECTS = """
 SELECT EXISTS (SELECT 1 FROM effects WHERE task_id = %(task_id)s AND status IN ('pending', 'uncertain'))
+"""
+
+KNOWN_EFFECTS = """
+SELECT id, invocation_key, tool_name, status, result
+FROM effects
+WHERE task_id = %(task_id)s AND status IN ('succeeded', 'failed')
+ORDER BY created_at, id
+"""
+
+FINALIZE_PENDING_EFFECTS = """
+UPDATE effects SET status = 'uncertain', result = '{"code":"interrupted_effect"}'::jsonb,
+    finished_at = clock_timestamp()
+WHERE task_id = %(task_id)s AND status = 'pending'
 """
 
 DUE_REMINDERS = """

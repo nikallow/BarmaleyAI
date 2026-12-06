@@ -28,6 +28,7 @@ from assistant.domain.memory import (
 )
 from assistant.domain.reminders import Reminder, ReminderDraft, ReminderState
 from assistant.domain.tasks import (
+    ApplicationEvent,
     Conversation,
     EffectJob,
     Job,
@@ -37,6 +38,7 @@ from assistant.domain.tasks import (
     TaskView,
     TerminalStatus,
     TurnJob,
+    format_known_effect_summary,
     reconcile_status,
 )
 from assistant.domain.tools import EffectIntent, EffectObservation, EffectStatus, KnownEffectStatus, OperationResult
@@ -120,6 +122,19 @@ def _uuid(row: Mapping[str, object], key: str) -> UUID:
         return UUID(val)
 
     msg = f"Expected UUID for column {key}"
+    raise TypeError(msg)
+
+
+def _opt_uuid(row: Mapping[str, object], key: str) -> UUID | None:
+    val = row[key]
+    if val is None:
+        return None
+    if isinstance(val, UUID):
+        return val
+    if isinstance(val, str):
+        return UUID(val)
+
+    msg = f"Expected UUID | None for column {key}"
     raise TypeError(msg)
 
 
@@ -236,7 +251,7 @@ def _conversation_from_row(row: Mapping[str, object]) -> Conversation:
     )
 
 
-def _task_view_from_row(row: Mapping[str, object]) -> TaskView:
+def _task_view_from_row(row: Mapping[str, object], *, known_effects: tuple[str, ...] = ()) -> TaskView:
     return TaskView(
         id=_int(row, "id"),
         owner_id=_str(row, "owner_id"),
@@ -249,6 +264,7 @@ def _task_view_from_row(row: Mapping[str, object]) -> TaskView:
         cancel_requested=_bool(row, "cancel_requested"),
         final_text=_opt_str(row, "final_text"),
         error_code=_opt_str(row, "error_code"),
+        known_effects=known_effects,
     )
 
 
@@ -438,35 +454,123 @@ async def _enqueue_task_delivery(
     )
 
 
-def _known_effect_recovery_entries(
+def _known_effect_status(raw: str) -> Literal["succeeded", "failed"]:
+    if raw == "succeeded":
+        return "succeeded"
+    if raw == "failed":
+        return "failed"
+
+    msg = f"Expected known effect status, got: {raw}"
+    raise ValueError(msg)
+
+
+def _known_effect_summaries(known_rows: Sequence[Mapping[str, object]]) -> tuple[str, ...]:
+    return tuple(
+        format_known_effect_summary(
+            _str(eff, "tool_name"),
+            _known_effect_status(_str(eff, "status")),
+            object_value(eff["result"]),
+        )
+        for eff in known_rows
+    )
+
+
+def _known_effect_entries(
     known_rows: Sequence[Mapping[str, object]],
-) -> tuple[list[tuple[Literal["message", "event"], Object]], list[str]]:
+    *,
+    proposal_id: UUID | None = None,
+    worker_events: Sequence[ApplicationEvent] = (),
+    recovered: bool = False,
+) -> tuple[list[tuple[Literal["message", "event"], Object]], list[str], set[int]]:
+    worker_by_key: dict[str, tuple[int, ApplicationEvent]] = {}
+    for idx, event in enumerate(worker_events):
+        if event.name == "effect_result" and isinstance(pid := event.data.get("proposal_id"), str):
+            worker_by_key[pid] = (idx, event)
+
     entries: list[tuple[Literal["message", "event"], Object]] = []
     summaries: list[str] = []
+    consumed: set[int] = set()
+    proposal_str = str(proposal_id) if proposal_id is not None else None
+
     for eff in known_rows:
-        eff_status = _effect_status(_str(eff, "status"))
+        eff_status = _known_effect_status(_str(eff, "status"))
         tool_name = _str(eff, "tool_name")
+        invocation_key = _str(eff, "invocation_key")
         eff_result = object_value(eff["result"])
 
-        entries.append(
-            (
-                "event",
-                {
-                    "name": "effect_result",
-                    "effect_id": str(_uuid(eff, "id")),
-                    "tool_name": tool_name,
-                    "effect": eff_status,
-                    "result": eff_result,
-                    "recovered": True,
-                },
-            )
+        data: Object = {
+            "name": "effect_result",
+            "effect_id": str(_uuid(eff, "id")),
+            "tool_name": tool_name,
+            "effect": eff_status,
+            "result": eff_result,
+        }
+        if proposal_str is not None and invocation_key == proposal_str:
+            data["proposal_id"] = proposal_str
+        if (matched := worker_by_key.get(invocation_key)) is not None:
+            idx, worker_event = matched
+            consumed.add(idx)
+            if isinstance(cleanup := worker_event.data.get("cleanup"), str):
+                data["cleanup"] = cleanup
+            if "proposal_id" not in data and isinstance(matched_pid := worker_event.data.get("proposal_id"), str):
+                data["proposal_id"] = matched_pid
+        if recovered:
+            data["recovered"] = True
+
+        entries.append(("event", data))
+        summaries.append(format_known_effect_summary(tool_name, eff_status, eff_result))
+
+    return entries, summaries, consumed
+
+
+def _format_terminal_delivery(
+    task_id: int,
+    status: TerminalStatus,
+    error_code: str | None,
+    known_summaries: Sequence[str],
+    *,
+    recovered: bool = False,
+) -> str:
+    base = (
+        f"Task {task_id} ended with status {status} ({error_code}) after restart."
+        if recovered
+        else f"Task {task_id} finished with status {status} ({error_code})."
+    )
+    if known_summaries:
+        return f"{base} Known effects: {', '.join(known_summaries)}."
+
+    return base
+
+
+async def _load_known_effects(conn: AsyncConnection[DictRow], task_id: int) -> list[DictRow]:
+    return await (await conn.execute(queries.KNOWN_EFFECTS, {"task_id": task_id})).fetchall()
+
+
+async def _expire_queued_tasks(conn: AsyncConnection[DictRow], *, telegram_chat_id: int | None) -> None:
+    expired_rows = await (await conn.execute(queries.EXPIRE_QUEUED)).fetchall()
+
+    for exp_row in expired_rows:
+        exp_id = _int(exp_row, "id")
+        updated = await (await conn.execute(queries.EXPIRE_TASK, {"task_id": exp_id})).fetchone()
+
+        if updated is None:
+            continue
+
+        await _append_history_items(
+            conn,
+            owner_id=_str(exp_row, "owner_id"),
+            conversation_id=_uuid(exp_row, "conversation_id"),
+            task_id=exp_id,
+            entries=[("event", {"name": "task_expired", "error_code": "queue_expired"})],
         )
 
-        path_val = eff_result.get("path")
-        label = f"{tool_name} ({path_val}): {eff_status}" if isinstance(path_val, str) else f"{tool_name}: {eff_status}"
-        summaries.append(label)
-
-    return entries, summaries
+        if _channel(_str(exp_row, "source")) == "telegram" and telegram_chat_id is not None:
+            await _enqueue_task_delivery(
+                conn,
+                task_id=exp_id,
+                destination=telegram_chat_id,
+                text=f"Task {exp_id} expired while waiting in the queue.",
+            )
 
 
 class _PostgresWorkerQueue:
@@ -531,19 +635,10 @@ class _PostgresWorkerQueue:
         else:
             error_code = "interrupted"
 
-        known_rows = await (
-            await self._conn.execute(
-                """
-                SELECT id, tool_name, status, result
-                FROM effects
-                WHERE task_id = %(task_id)s AND status IN ('succeeded', 'failed')
-                ORDER BY created_at, id
-                """,
-                {"task_id": task_id},
-            )
-        ).fetchall()
-
-        entries, known_summaries = _known_effect_recovery_entries(known_rows)
+        known_rows = await _load_known_effects(self._conn, task_id)
+        entries, known_summaries, _ = _known_effect_entries(
+            known_rows, proposal_id=_opt_uuid(row, "proposal_id"), recovered=True
+        )
         entries.append(("event", {"name": "task_recovered", "status": status, "error_code": error_code}))
 
         await _append_history_items(
@@ -566,9 +661,7 @@ class _PostgresWorkerQueue:
         )
 
         if source == "telegram" and self._telegram_chat_id is not None:
-            delivery_text = f"Task {task_id} ended with status {status} ({error_code}) after restart."
-            if known_summaries:
-                delivery_text += f" Known effects: {', '.join(known_summaries)}."
+            delivery_text = _format_terminal_delivery(task_id, status, error_code, known_summaries, recovered=True)
             await _enqueue_task_delivery(
                 self._conn,
                 task_id=task_id,
@@ -576,41 +669,19 @@ class _PostgresWorkerQueue:
                 text=delivery_text,
             )
 
+    async def expire_queued(self) -> None:
+        await self.check_ownership()
+
+        with _translate_store_errors():
+            async with self._conn.transaction():
+                await _expire_queued_tasks(self._conn, telegram_chat_id=self._telegram_chat_id)
+
     async def claim(self, *, execution_seconds: float) -> Job | None:
         await self.check_ownership()
 
         with _translate_store_errors():
             async with self._conn.transaction():
-                expired_rows = await (await self._conn.execute(queries.EXPIRE_QUEUED)).fetchall()
-                for exp_row in expired_rows:
-                    exp_id = _int(exp_row, "id")
-                    task_row = await (
-                        await self._conn.execute("SELECT * FROM tasks WHERE id = %(id)s", {"id": exp_id})
-                    ).fetchone()
-
-                    if task_row is None:
-                        continue
-
-                    updated = await (await self._conn.execute(queries.EXPIRE_TASK, {"task_id": exp_id})).fetchone()
-
-                    if updated is None:
-                        continue
-
-                    await _append_history_items(
-                        self._conn,
-                        owner_id=_str(task_row, "owner_id"),
-                        conversation_id=_uuid(task_row, "conversation_id"),
-                        task_id=exp_id,
-                        entries=[("event", {"name": "task_expired", "error_code": "queue_expired"})],
-                    )
-
-                    if _channel(_str(task_row, "source")) == "telegram" and self._telegram_chat_id is not None:
-                        await _enqueue_task_delivery(
-                            self._conn,
-                            task_id=exp_id,
-                            destination=self._telegram_chat_id,
-                            text=f"Task {exp_id} expired while waiting in the queue.",
-                        )
+                await _expire_queued_tasks(self._conn, telegram_chat_id=self._telegram_chat_id)
 
                 next_row = await (await self._conn.execute(queries.LOCK_NEXT_TASK)).fetchone()
 
@@ -739,28 +810,20 @@ async def _reconcile_task_outcome(
     )
 
 
-async def _append_task_events(
-    conn: AsyncConnection[DictRow],
-    scope: Scope,
-    outcome: TaskOutcome,
-    *,
+def _extra_task_events(
+    worker_events: Sequence[ApplicationEvent],
+    consumed: set[int],
     status: TerminalStatus,
     error_code: str | None,
-) -> None:
+) -> list[tuple[Literal["message", "event"], Object]]:
     events: list[tuple[Literal["message", "event"], Object]] = [
-        ("event", {"name": event.name, **event.data}) for event in outcome.events
+        ("event", {"name": event.name, **event.data}) for idx, event in enumerate(worker_events) if idx not in consumed
     ]
-    if not events and status != "completed":
-        events.append(("event", {"name": f"task_{status}", "error_code": error_code}))
+    task_event_name = f"task_{status}"
+    if status != "completed" and not any(data.get("name") == task_event_name for _, data in events):
+        events.append(("event", {"name": task_event_name, "error_code": error_code}))
 
-    if events:
-        await _append_history_items(
-            conn,
-            owner_id=scope.owner_id,
-            conversation_id=scope.conversation_id,
-            task_id=scope.task_id,
-            entries=events,
-        )
+    return events
 
 
 class PostgresStore:
@@ -939,19 +1002,21 @@ class PostgresStore:
 
     async def task(self, owner_id: str, task_id: int) -> TaskView:
         with _translate_store_errors():
-            async with self._pool.connection() as raw_conn:
-                async with raw_conn.cursor(row_factory=dict_row) as cur:
-                    await cur.execute(
+            async with self._pool.connection() as conn, conn.transaction():
+                await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+
+                row = await (
+                    await conn.execute(
                         "SELECT * FROM tasks WHERE id = %(task_id)s AND owner_id = %(owner_id)s",
                         {"task_id": task_id, "owner_id": owner_id},
                     )
-                    row = await cur.fetchone()
-
+                ).fetchone()
                 if row is None:
                     msg = "task_not_found"
                     raise AssistantError(msg, f"Task {task_id} not found")
 
-                return _task_view_from_row(row)
+                known_rows = await _load_known_effects(conn, task_id)
+                return _task_view_from_row(row, known_effects=_known_effect_summaries(known_rows))
 
     async def history_page(
         self, owner_id: str, conversation_id: UUID, *, after_seq: int, limit: int
@@ -1003,7 +1068,8 @@ class PostgresStore:
                     if status != "completed":
                         msg = "request_incomplete"
                         raise ConflictError(msg, "Cancel request is not completed")
-                    return _task_view_from_row(row)
+                    known_rows = await _load_known_effects(conn, task_id)
+                    return _task_view_from_row(row, known_effects=_known_effect_summaries(known_rows))
 
                 current_status = _task_status(_str(row, "status"))
                 if current_status == "queued":
@@ -1047,7 +1113,8 @@ class PostgresStore:
                     msg = "task_not_found"
                     raise AssistantError(msg, f"Task {task_id} not found")
 
-                view = _task_view_from_row(refreshed)
+                known_rows = await _load_known_effects(conn, task_id)
+                view = _task_view_from_row(refreshed, known_effects=_known_effect_summaries(known_rows))
                 await _finish_request(
                     conn, request, status="completed", result={"task_id": task_id, "status": view.status}
                 )
@@ -1450,61 +1517,86 @@ class PostgresStore:
                         message=f"Task {scope.task_id} is already {current_status}",
                     )
 
-                row_cancel_requested = _bool(task_row, "cancel_requested")
-                final_status = await _reconcile_task_outcome(conn, scope.task_id, outcome.status, row_cancel_requested)
+                return await self._finish_running_task(conn, scope, task_row, outcome)
 
-                kind = _task_kind(_str(task_row, "kind"))
-                source = _channel(_str(task_row, "source"))
-                final_text: str | None = None
-                error_code: str | None = outcome.error_code
-                delivery_buttons: list[Object] = []
+    async def _finish_running_task(
+        self,
+        conn: AsyncConnection[DictRow],
+        scope: Scope,
+        task_row: Mapping[str, object],
+        outcome: TaskOutcome,
+    ) -> TerminalStatus:
+        await conn.execute(queries.FINALIZE_PENDING_EFFECTS, {"task_id": scope.task_id})
 
-                if final_status == "completed":
-                    final_text = outcome.final_text
-                    error_code = None
-                else:
-                    fallback = {"uncertain": "effect_uncertain", "failed": "task_failed", "cancelled": "cancelled"}
-                    error_code = error_code if error_code not in {None, ""} else fallback[final_status]
+        row_cancel_requested = _bool(task_row, "cancel_requested")
+        final_status = await _reconcile_task_outcome(conn, scope.task_id, outcome.status, row_cancel_requested)
+        kind = _task_kind(_str(task_row, "kind"))
+        source = _channel(_str(task_row, "source"))
+        final_text: str | None = outcome.final_text if final_status == "completed" else None
+        error_code = self._resolve_error_code(final_status, outcome.error_code)
+        delivery_buttons: list[Object] = []
+        known_summaries: list[str] = []
 
-                if final_status == "completed" and kind == "turn":
-                    delivery_buttons = await _append_completed_turn(
-                        conn, scope, outcome, user_text=_str(task_row, "text")
-                    )
-                else:
-                    await _append_task_events(conn, scope, outcome, status=final_status, error_code=error_code)
+        if final_status == "completed" and kind == "turn":
+            delivery_buttons = await _append_completed_turn(conn, scope, outcome, user_text=_str(task_row, "text"))
+        else:
+            known_rows = await _load_known_effects(conn, scope.task_id)
+            events, known_summaries, consumed = _known_effect_entries(
+                known_rows,
+                proposal_id=_opt_uuid(task_row, "proposal_id"),
+                worker_events=outcome.events,
+            )
+            events.extend(_extra_task_events(outcome.events, consumed, final_status, error_code))
+            await _append_history_items(
+                conn,
+                owner_id=scope.owner_id,
+                conversation_id=scope.conversation_id,
+                task_id=scope.task_id,
+                entries=events,
+            )
 
-                updated = await (
-                    await conn.execute(
-                        queries.FINISH_TASK,
-                        {
-                            "task_id": scope.task_id,
-                            "status": final_status,
-                            "final_text": final_text,
-                            "error_code": error_code,
-                            "cancel_requested": row_cancel_requested,
-                        },
-                    )
-                ).fetchone()
+        updated = await (
+            await conn.execute(
+                queries.FINISH_TASK,
+                {
+                    "task_id": scope.task_id,
+                    "status": final_status,
+                    "final_text": final_text,
+                    "error_code": error_code,
+                    "cancel_requested": row_cancel_requested,
+                },
+            )
+        ).fetchone()
 
-                if updated is None:
-                    msg = "task_already_finished"
-                    raise ConflictError(msg, f"Task {scope.task_id} could not be finished")
+        if updated is None:
+            msg = "task_already_finished"
+            raise ConflictError(msg, f"Task {scope.task_id} could not be finished")
 
-                if source == "telegram" and self._telegram_chat_id is not None:
-                    delivery_text = (
-                        final_text
-                        if final_text is not None
-                        else f"Task {scope.task_id} finished with status {final_status} ({error_code})."
-                    )
-                    await _enqueue_task_delivery(
-                        conn,
-                        task_id=scope.task_id,
-                        destination=self._telegram_chat_id,
-                        text=delivery_text,
-                        buttons=delivery_buttons,
-                    )
+        if source == "telegram" and self._telegram_chat_id is not None:
+            delivery_text = (
+                final_text
+                if final_text is not None
+                else _format_terminal_delivery(scope.task_id, final_status, error_code, known_summaries)
+            )
+            await _enqueue_task_delivery(
+                conn,
+                task_id=scope.task_id,
+                destination=self._telegram_chat_id,
+                text=delivery_text,
+                buttons=delivery_buttons,
+            )
 
-                return final_status
+        return final_status
+
+    @staticmethod
+    def _resolve_error_code(status: TerminalStatus, error_code: str | None) -> str | None:
+        if status == "completed":
+            return None
+        if error_code not in {None, ""}:
+            return error_code
+
+        fallback = {"uncertain": "effect_uncertain", "failed": "task_failed", "cancelled": "cancelled"}
+        return fallback[status]
 
     # --- ContextStore ---
 

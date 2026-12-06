@@ -270,6 +270,8 @@ def _print_task(view: TaskView) -> None:
     _write(f"Task {view.id}: {view.status}{error}{requested}  [conversation {view.conversation_id}]")
     if view.final_text is not None:
         _write(view.final_text)
+    if view.known_effects and view.status in {"failed", "cancelled", "uncertain"}:
+        _write("Known effects: " + ", ".join(view.known_effects))
     if view.status == "uncertain":
         _write("Warning: External actions may have occurred. Check their outcome before repeating the request.")
 

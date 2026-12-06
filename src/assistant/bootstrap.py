@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from json import dumps
 from time import monotonic
 from types import FrameType
-from typing import override
+from typing import NoReturn, override
 
 from assistant.agent.context import ContextBuilder
 from assistant.agent.loop import AgentLoop
@@ -21,7 +21,7 @@ from assistant.application.worker import Worker
 from assistant.channels.cli import CLI
 from assistant.channels.delivery import DeliverySender
 from assistant.config import Settings, load_settings
-from assistant.domain.errors import AssistantError, UnavailableError
+from assistant.domain.errors import AssistantError, FatalExecutionError, PersistenceError, UnavailableError
 from assistant.domain.time import Deadline
 from assistant.extensions.unavailable import UnavailableExtensions
 from assistant.infrastructure.docker.runtime import ContainerLimits, DockerContainerRuntime
@@ -92,6 +92,13 @@ def _configure_logging(level_name: str) -> None:
     logging.basicConfig(level=level, handlers=[handler], force=True)
 
 
+def _abort_process(reason: str) -> NoReturn:
+    _log.critical("daemon_abort", extra={"reason": reason})
+    sys.stderr.flush()
+    sys.stdout.flush()
+    os._exit(1)
+
+
 async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatchdog) -> None:
     pool = PostgresPool(settings.database_url)
     gateway = LiteLLMGateway(settings.gateway.base_url, settings.gateway.api_key)
@@ -158,9 +165,11 @@ async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatch
             authorization=settings.authorization,
             execution_seconds=settings.execution_seconds,
             is_blocked=docker_blocked_reason,
+            abort_process=_abort_process,
         )
 
-        await _run_services(worker, store, telegram_transport, chat_id=chat_id, stop=stop)
+        telegram = (telegram_transport, chat_id) if telegram_transport is not None and chat_id is not None else None
+        await _run_services(worker, store, telegram, stop=stop, watchdog=watchdog)
     finally:
         with watchdog.limit(_SHUTDOWN_GRACE_SECONDS):
             await gateway.close()
@@ -172,13 +181,14 @@ async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatch
 async def _run_services(
     worker: Worker,
     store: PostgresStore,
-    telegram_transport: TelegramTransport | None,
+    telegram: tuple[TelegramTransport, int] | None,
     *,
-    chat_id: int | None,
     stop: asyncio.Event,
+    watchdog: _DaemonWatchdog,
 ) -> None:
     tasks: list[asyncio.Task[None]] = [asyncio.create_task(worker.run(), name="worker")]
-    if chat_id is not None and telegram_transport is not None:
+    if telegram is not None:
+        telegram_transport, chat_id = telegram
         scheduler = Scheduler(store, destination=chat_id)
         delivery = DeliverySender(store, telegram_transport)
         tasks.extend(
@@ -190,18 +200,42 @@ async def _run_services(
         _log.info("telegram_inbound_not_integrated", extra={"reason": "Telegram outbound active; poller pending"})
 
     stop_task = asyncio.create_task(stop.wait(), name="stop")
+    primary_error: BaseException | None = None
 
     try:
         done, _ = await asyncio.wait((*tasks, stop_task), return_when=asyncio.FIRST_COMPLETED)
         for finished in done:
             if finished is not stop_task:
                 finished.result()
+    except BaseException as exc:
+        primary_error = exc
+        raise
     finally:
-        for task in (*tasks, stop_task):
+        await _shutdown_services((*tasks, stop_task), primary_error=primary_error, watchdog=watchdog)
+
+
+async def _shutdown_services(
+    tasks: tuple[asyncio.Task[object], ...],
+    *,
+    primary_error: BaseException | None,
+    watchdog: _DaemonWatchdog,
+) -> None:
+    with watchdog.limit(_SHUTDOWN_GRACE_SECONDS):
+        for task in tasks:
             if not task.done():
                 task.cancel()
 
-        await asyncio.gather(*tasks, stop_task, return_exceptions=True)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    critical_error: BaseException | None = None
+    for task, result in zip(tasks, results, strict=True):
+        if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+            _log.error("service_shutdown_error", extra={"reason": f"{task.get_name()}: {result}"})
+            if critical_error is None and isinstance(result, (PersistenceError, FatalExecutionError)):
+                critical_error = result
+
+    if critical_error is not None and (primary_error is None or isinstance(primary_error, asyncio.CancelledError)):
+        raise critical_error
 
 
 def _run_daemon(settings: Settings) -> None:

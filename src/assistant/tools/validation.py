@@ -1,10 +1,12 @@
 import json
 import math
+import operator
 import unicodedata
 from collections.abc import Callable
-from typing import Any, NoReturn
+from typing import NoReturn
 
-from ..domain import Json, Obj
+from assistant.domain.json import Json
+from assistant.domain.json import Object as Obj
 
 MAX_TOOL_ARGUMENT_BYTES = 64 * 1024
 MAX_JSON_DEPTH = 16
@@ -41,9 +43,11 @@ def parse_json_object(raw: str) -> Obj:
     try:
         raw_bytes = raw.encode("utf-8")
     except UnicodeEncodeError as exc:
-        raise ValueError("tool arguments contain invalid Unicode") from exc
+        msg = "tool arguments contain invalid Unicode"
+        raise ValueError(msg) from exc
     if len(raw_bytes) > MAX_TOOL_ARGUMENT_BYTES:
-        raise ValueError("tool arguments exceed the byte limit")
+        msg = "tool arguments exceed the byte limit"
+        raise ValueError(msg)
 
     try:
         decoded: object = json.loads(
@@ -52,13 +56,16 @@ def parse_json_object(raw: str) -> Obj:
             parse_constant=_reject_non_finite,
         )
     except (ValueError, RecursionError) as exc:
-        raise ValueError(f"tool arguments are not valid JSON: {exc}") from exc
+        msg = f"tool arguments are not valid JSON: {exc}"
+        raise ValueError(msg) from exc
 
     if not isinstance(decoded, dict):
-        raise ValueError("tool arguments must be a JSON object")
+        msg = "tool arguments must be a JSON object"
+        raise ValueError(msg)
     normalized = validate_json_value(decoded)
     if not isinstance(normalized, dict):
-        raise ValueError("tool arguments must be a JSON object")
+        msg = "tool arguments must be a JSON object"
+        raise ValueError(msg)
     return normalized
 
 
@@ -66,14 +73,17 @@ def normalize_object_schema(value: object) -> Obj:
     try:
         schema = validate_json_value(value)
     except ValueError as exc:
-        raise ValueError(f"MCP tool schema is not valid JSON: {exc}") from exc
+        msg = f"MCP tool schema is not valid JSON: {exc}"
+        raise ValueError(msg) from exc
     if not isinstance(schema, dict) or schema.get("type") != "object":
-        raise ValueError("MCP tool schema must describe a JSON object")
+        msg = "MCP tool schema must describe a JSON object"
+        raise ValueError(msg)
 
     normalized = _normalize_schema(schema, 0)
     encoded = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     if len(encoded) > _MAX_SCHEMA_BYTES:
-        raise ValueError("MCP tool schema exceeds the byte limit")
+        msg = "MCP tool schema exceeds the byte limit"
+        raise ValueError(msg)
     return normalized
 
 
@@ -81,21 +91,25 @@ def validate_tool_arguments(schema: Obj, args: Obj) -> None:
     normalized_schema = normalize_object_schema(schema)
     normalized_args = validate_json_value(args)
     if not isinstance(normalized_args, dict):
-        raise ValueError("tool arguments must be a JSON object")
+        msg = "tool arguments must be a JSON object"
+        raise ValueError(msg)
     encoded = json.dumps(normalized_args, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     if len(encoded) > MAX_TOOL_ARGUMENT_BYTES:
-        raise ValueError("tool arguments exceed the byte limit")
+        msg = "tool arguments exceed the byte limit"
+        raise ValueError(msg)
     _validate_value(normalized_args, normalized_schema, "$", 0)
 
 
 def validate_json_value(value: object, depth: int = 0) -> Json:
     if depth > MAX_JSON_DEPTH:
-        raise ValueError("JSON value exceeds the nesting limit")
+        msg = "JSON value exceeds the nesting limit"
+        raise ValueError(msg)
     if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, float):
         if not math.isfinite(value):
-            raise ValueError("JSON value contains a non-finite number")
+            msg = "JSON value contains a non-finite number"
+            raise ValueError(msg)
         return value
     if isinstance(value, str):
         _validate_unicode(value)
@@ -106,20 +120,37 @@ def validate_json_value(value: object, depth: int = 0) -> Json:
         converted: Obj = {}
         for key, item in value.items():
             if not isinstance(key, str):
-                raise ValueError("JSON object keys must be strings")
+                msg = "JSON object keys must be strings"
+                raise ValueError(msg)
             _validate_unicode(key)
             converted[key] = validate_json_value(item, depth + 1)
         return converted
-    raise ValueError("value is not JSON-compatible")
+    msg = "value is not JSON-compatible"
+    raise ValueError(msg)
 
 
 def _normalize_schema(schema: Obj, depth: int) -> Obj:
     if depth > MAX_JSON_DEPTH:
-        raise ValueError("MCP schema exceeds the nesting limit")
+        msg = "MCP schema exceeds the nesting limit"
+        raise ValueError(msg)
     unknown = schema.keys() - _SCHEMA_KEYS
     if unknown:
-        raise ValueError(f"MCP schema uses unsupported keyword: {sorted(unknown)[0]}")
+        msg = f"MCP schema uses unsupported keyword: {min(unknown)}"
+        raise ValueError(msg)
 
+    schema_type = _schema_type(schema)
+    normalized: Obj = {"type": schema_type}
+    _normalize_metadata(schema, schema_type, normalized)
+    if schema_type == "object":
+        normalized.update(_normalize_object_schema(schema, depth))
+    elif schema_type == "array":
+        normalized["items"] = _normalize_array_schema(schema, depth)
+    normalized.update(_normalize_size_bounds(schema, schema_type))
+    normalized.update(_normalize_numeric_bounds(schema, schema_type))
+    return normalized
+
+
+def _schema_type(schema: Obj) -> str:
     schema_type = schema.get("type")
     if not isinstance(schema_type, str) or schema_type not in {
         "object",
@@ -130,60 +161,82 @@ def _normalize_schema(schema: Obj, depth: int) -> Obj:
         "boolean",
         "null",
     }:
-        raise ValueError("MCP schema has an unsupported or missing type")
-    normalized: Obj = {}
-    for key in ("type", "title", "description", "enum", "const"):
+        msg = "MCP schema has an unsupported or missing type"
+        raise ValueError(msg)
+    return schema_type
+
+
+def _normalize_metadata(schema: Obj, schema_type: str, normalized: Obj) -> None:
+    for key in ("title", "description", "enum", "const"):
         if key in schema:
             normalized[key] = schema[key]
     for key in ("title", "description"):
         if key in normalized and not isinstance(normalized[key], str):
-            raise ValueError(f"MCP schema {key} must be a string")
-
+            msg = f"MCP schema {key} must be a string"
+            raise ValueError(msg)
     if "enum" in schema:
         enum = schema["enum"]
         if not isinstance(enum, list) or not enum:
-            raise ValueError("MCP schema enum must be a non-empty array")
+            msg = "MCP schema enum must be a non-empty array"
+            raise ValueError(msg)
         if any(not _matches_type(item, schema_type) for item in enum):
-            raise ValueError("MCP schema enum contains a value of the wrong type")
+            msg = "MCP schema enum contains a value of the wrong type"
+            raise ValueError(msg)
         normalized["enum"] = enum
     if "const" in schema and not _matches_type(schema["const"], schema_type):
-        raise ValueError("MCP schema const has the wrong type")
+        msg = "MCP schema const has the wrong type"
+        raise ValueError(msg)
 
-    if schema_type == "object":
-        properties = schema.get("properties", {})
-        required = schema.get("required", [])
-        additional = schema.get("additionalProperties", False)
-        if not isinstance(properties, dict) or not isinstance(required, list):
-            raise ValueError("MCP object schema is malformed")
-        if additional is not False:
-            raise ValueError("MCP object schemas must reject additional properties")
-        if any(not isinstance(key, str) for key in required) or len(required) != len(set(required)):
-            raise ValueError("MCP object schema required list is malformed")
-        if any(key not in properties for key in required):
-            raise ValueError("MCP object schema requires an unknown property")
-        normalized_properties: Obj = {}
-        for name, child in properties.items():
-            if not isinstance(name, str) or not isinstance(child, dict):
-                raise ValueError("MCP object schema properties are malformed")
-            normalized_properties[name] = _normalize_schema(child, depth + 1)
-        normalized["properties"] = normalized_properties
-        normalized["required"] = required
-        normalized["additionalProperties"] = False
-    elif schema_type == "array":
-        items = schema.get("items")
-        if not isinstance(items, dict):
-            raise ValueError("MCP array schema must define item constraints")
-        normalized["items"] = _normalize_schema(items, depth + 1)
 
+def _normalize_object_schema(schema: Obj, depth: int) -> Obj:
+    properties = schema.get("properties", {})
+    required = schema.get("required", [])
+    if not isinstance(properties, dict) or not isinstance(required, list):
+        msg = "MCP object schema is malformed"
+        raise ValueError(msg)
+    if schema.get("additionalProperties", False) is not False:
+        msg = "MCP object schemas must reject additional properties"
+        raise ValueError(msg)
+    if any(not isinstance(key, str) for key in required) or len(required) != len(set(required)):
+        msg = "MCP object schema required list is malformed"
+        raise ValueError(msg)
+    if any(key not in properties for key in required):
+        msg = "MCP object schema requires an unknown property"
+        raise ValueError(msg)
+
+    normalized_properties: Obj = {}
+    for name, child in properties.items():
+        if not isinstance(name, str) or not isinstance(child, dict):
+            msg = "MCP object schema properties are malformed"
+            raise ValueError(msg)
+        normalized_properties[name] = _normalize_schema(child, depth + 1)
+    return {
+        "properties": normalized_properties,
+        "required": required,
+        "additionalProperties": False,
+    }
+
+
+def _normalize_array_schema(schema: Obj, depth: int) -> Obj:
+    items = schema.get("items")
+    if not isinstance(items, dict):
+        msg = "MCP array schema must define item constraints"
+        raise ValueError(msg)
+    return _normalize_schema(items, depth + 1)
+
+
+def _normalize_size_bounds(schema: Obj, schema_type: str) -> Obj:
     bound_fields = {
         "string": ("minLength", "maxLength"),
         "array": ("minItems", "maxItems"),
     }.get(schema_type, ())
+    normalized: Obj = {}
     for key in bound_fields:
         if key in schema:
             bound = schema[key]
             if isinstance(bound, bool) or not isinstance(bound, int) or bound < 0:
-                raise ValueError(f"MCP schema {key} must be a non-negative integer")
+                msg = f"MCP schema {key} must be a non-negative integer"
+                raise ValueError(msg)
             normalized[key] = bound
     if len(bound_fields) == 2:
         minimum, maximum = bound_fields
@@ -196,17 +249,24 @@ def _normalize_schema(schema: Obj, depth: int) -> Obj:
             and not isinstance(maximum_value, bool)
             and minimum_value > maximum_value
         ):
-            raise ValueError(f"MCP schema {minimum} exceeds {maximum}")
+            msg = f"MCP schema {minimum} exceeds {maximum}"
+            raise ValueError(msg)
+    return normalized
 
+
+def _normalize_numeric_bounds(schema: Obj, schema_type: str) -> Obj:
     numeric_fields = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
+    normalized: Obj = {}
     if schema_type in {"integer", "number"}:
         for key in numeric_fields:
             if key in schema:
                 bound = schema[key]
                 if isinstance(bound, bool) or not isinstance(bound, (int, float)):
-                    raise ValueError(f"MCP schema {key} must be numeric")
+                    msg = f"MCP schema {key} must be numeric"
+                    raise ValueError(msg)
                 if isinstance(bound, float) and not math.isfinite(bound):
-                    raise ValueError(f"MCP schema {key} must be finite")
+                    msg = f"MCP schema {key} must be finite"
+                    raise ValueError(msg)
                 normalized[key] = bound
         lower = normalized.get("exclusiveMinimum", normalized.get("minimum"))
         upper = normalized.get("exclusiveMaximum", normalized.get("maximum"))
@@ -217,91 +277,120 @@ def _normalize_schema(schema: Obj, depth: int) -> Obj:
             and not isinstance(upper, bool)
             and lower > upper
         ):
-            raise ValueError("MCP numeric schema has an inverted range")
+            msg = "MCP numeric schema has an inverted range"
+            raise ValueError(msg)
     elif any(key in schema for key in numeric_fields):
-        raise ValueError("MCP numeric constraints require a numeric type")
-
+        msg = "MCP numeric constraints require a numeric type"
+        raise ValueError(msg)
     return normalized
 
 
 def _validate_value(value: Json, schema: Obj, path: str, depth: int) -> None:
     if depth > MAX_JSON_DEPTH:
-        raise ValueError("tool arguments exceed the nesting limit")
+        msg = "tool arguments exceed the nesting limit"
+        raise ValueError(msg)
     schema_type = schema.get("type")
     if not isinstance(schema_type, str) or not _matches_type(value, schema_type):
-        raise ValueError(f"{path} must be {schema_type}")
+        msg = f"{path} must be {schema_type}"
+        raise ValueError(msg)
 
+    _validate_enum_const(value, schema, path)
+    if isinstance(value, str):
+        _validate_string(value, schema, path)
+    elif isinstance(value, list):
+        _validate_array(value, schema, path, depth)
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        _validate_number(value, schema, path)
+    elif isinstance(value, dict):
+        _validate_object(value, schema, path, depth)
+
+
+def _validate_enum_const(value: Json, schema: Obj, path: str) -> None:
     enum = schema.get("enum")
     if enum is not None and (
         not isinstance(enum, list) or not any(type(value) is type(item) and value == item for item in enum)
     ):
-        raise ValueError(f"{path} is not an allowed value")
+        msg = f"{path} is not an allowed value"
+        raise ValueError(msg)
     const = schema.get("const")
     if "const" in schema and (type(value) is not type(const) or value != const):
-        raise ValueError(f"{path} does not match the required value")
+        msg = f"{path} does not match the required value"
+        raise ValueError(msg)
 
-    if isinstance(value, str):
-        _check_bound(value, schema, "minLength", lambda current, bound: current >= bound, path)
-        _check_bound(value, schema, "maxLength", lambda current, bound: current <= bound, path)
-    elif isinstance(value, list):
-        _check_bound(value, schema, "minItems", lambda current, bound: current >= bound, path)
-        _check_bound(value, schema, "maxItems", lambda current, bound: current <= bound, path)
-        item_schema = schema.get("items")
-        if not isinstance(item_schema, dict):
-            raise ValueError(f"{path} has no valid item schema")
-        for index, item in enumerate(value):
-            _validate_value(item, item_schema, f"{path}[{index}]", depth + 1)
-    elif isinstance(value, (int, float)) and not isinstance(value, bool):
-        if isinstance(value, float) and not math.isfinite(value):
-            raise ValueError(f"{path} must be finite")
-        for key, comparator in (
-            ("minimum", lambda current, bound: current >= bound),
-            ("maximum", lambda current, bound: current <= bound),
-            ("exclusiveMinimum", lambda current, bound: current > bound),
-            ("exclusiveMaximum", lambda current, bound: current < bound),
-        ):
-            _check_bound(value, schema, key, comparator, path)
-    elif isinstance(value, dict):
-        properties = schema.get("properties")
-        required = schema.get("required")
-        if not isinstance(properties, dict) or not isinstance(required, list):
-            raise ValueError(f"{path} has an invalid object schema")
-        required_names = [key for key in required if isinstance(key, str)]
-        if len(required_names) != len(required):
-            raise ValueError(f"{path} has an invalid required list")
-        missing = [key for key in required_names if key not in value]
-        if missing:
-            raise ValueError(f"{path} is missing required property {sorted(missing)[0]}")
-        extra = value.keys() - properties.keys()
-        if extra:
-            raise ValueError(f"{path} contains unknown property {sorted(extra)[0]}")
-        for key, item in value.items():
-            property_schema = properties[key]
-            if not isinstance(property_schema, dict):
-                raise ValueError(f"{path}.{key} has an invalid schema")
-            _validate_value(item, property_schema, f"{path}.{key}", depth + 1)
+
+def _validate_string(value: str, schema: Obj, path: str) -> None:
+    _check_bound(value, schema, "minLength", operator.ge, path)
+    _check_bound(value, schema, "maxLength", operator.le, path)
+
+
+def _validate_array(value: list[Json], schema: Obj, path: str, depth: int) -> None:
+    _check_bound(value, schema, "minItems", operator.ge, path)
+    _check_bound(value, schema, "maxItems", operator.le, path)
+    item_schema = schema.get("items")
+    if not isinstance(item_schema, dict):
+        msg = f"{path} has no valid item schema"
+        raise ValueError(msg)
+    for index, item in enumerate(value):
+        _validate_value(item, item_schema, f"{path}[{index}]", depth + 1)
+
+
+def _validate_number(value: float, schema: Obj, path: str) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        msg = f"{path} must be finite"
+        raise ValueError(msg)
+    for key, comparator in (
+        ("minimum", operator.ge),
+        ("maximum", operator.le),
+        ("exclusiveMinimum", operator.gt),
+        ("exclusiveMaximum", operator.lt),
+    ):
+        _check_bound(value, schema, key, comparator, path)
+
+
+def _validate_object(value: Obj, schema: Obj, path: str, depth: int) -> None:
+    properties = schema.get("properties")
+    required = schema.get("required")
+    if not isinstance(properties, dict) or not isinstance(required, list):
+        msg = f"{path} has an invalid object schema"
+        raise ValueError(msg)
+    required_names = [key for key in required if isinstance(key, str)]
+    if len(required_names) != len(required):
+        msg = f"{path} has an invalid required list"
+        raise ValueError(msg)
+    missing = [key for key in required_names if key not in value]
+    if missing:
+        msg = f"{path} is missing required property {min(missing)}"
+        raise ValueError(msg)
+    extra = value.keys() - properties.keys()
+    if extra:
+        msg = f"{path} contains unknown property {min(extra)}"
+        raise ValueError(msg)
+    for key, item in value.items():
+        property_schema = properties[key]
+        if not isinstance(property_schema, dict):
+            msg = f"{path}.{key} has an invalid schema"
+            raise ValueError(msg)
+        _validate_value(item, property_schema, f"{path}.{key}", depth + 1)
 
 
 def _matches_type(value: Json, expected: str) -> bool:
-    if expected == "object":
-        return isinstance(value, dict)
-    if expected == "array":
-        return isinstance(value, list)
-    if expected == "string":
-        return isinstance(value, str)
-    if expected == "integer":
-        return isinstance(value, int) and not isinstance(value, bool)
-    if expected == "number":
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
-    if expected == "boolean":
-        return isinstance(value, bool)
-    if expected == "null":
-        return value is None
-    return False
+    if expected in {"integer", "number"}:
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and (expected == "number" or isinstance(value, int))
+        )
+    return {
+        "object": isinstance(value, dict),
+        "array": isinstance(value, list),
+        "string": isinstance(value, str),
+        "boolean": isinstance(value, bool),
+        "null": value is None,
+    }.get(expected, False)
 
 
 def _check_bound(
-    value: str | list[Json] | int | float,
+    value: str | list[Json] | float,
     schema: Obj,
     key: str,
     compare: Callable[[int | float, int | float], bool],
@@ -311,33 +400,40 @@ def _check_bound(
         actual = len(value) if isinstance(value, (str, list)) else value
         bound = schema[key]
         if isinstance(bound, bool) or not isinstance(bound, (int, float)):
-            raise ValueError(f"MCP schema {key} is malformed")
+            msg = f"MCP schema {key} is malformed"
+            raise ValueError(msg)
         if not compare(actual, bound):
-            raise ValueError(f"{path} does not satisfy {key}")
+            msg = f"{path} does not satisfy {key}"
+            raise ValueError(msg)
 
 
 def _validate_unicode(value: str) -> None:
     for char in value:
         codepoint = ord(char)
         category = unicodedata.category(char)
-        if (
-            (category in {"Cc", "Cs"} and char not in {"\t", "\n", "\r"})
-            or (category == "Cf" and codepoint not in {0x200C, 0x200D})
-            or codepoint in _BIDI_CONTROLS
-            or 0xFDD0 <= codepoint <= 0xFDEF
-            or codepoint & 0xFFFF in {0xFFFE, 0xFFFF}
+        if any(
+            (
+                (category in {"Cc", "Cs"} and char not in {"\t", "\n", "\r"}),
+                category == "Cf" and codepoint not in {0x200C, 0x200D},
+                codepoint in _BIDI_CONTROLS,
+                0xFDD0 <= codepoint <= 0xFDEF,
+                codepoint & 0xFFFF in {0xFFFE, 0xFFFF},
+            )
         ):
-            raise ValueError("JSON string contains forbidden Unicode")
+            msg = "JSON string contains forbidden Unicode"
+            raise ValueError(msg)
 
 
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError(f"duplicate argument key: {key}")
+            msg = f"duplicate argument key: {key}"
+            raise ValueError(msg)
         result[key] = value
     return result
 
 
 def _reject_non_finite(value: str) -> NoReturn:
-    raise ValueError(f"non-finite JSON number is not allowed: {value}")
+    msg = f"non-finite JSON number is not allowed: {value}"
+    raise ValueError(msg)

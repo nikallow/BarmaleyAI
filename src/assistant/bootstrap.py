@@ -21,9 +21,11 @@ from assistant.application.worker import Worker
 from assistant.channels.cli import CLI
 from assistant.channels.delivery import DeliverySender
 from assistant.config import Settings, load_settings
-from assistant.domain.errors import AssistantError, UnavailableError
+from assistant.domain.errors import AssistantError, FatalExecutionError, UnavailableError
 from assistant.domain.time import Deadline
-from assistant.extensions.unavailable import UnavailableExtensions
+from assistant.extensions.agents import WorkspaceExtensions
+from assistant.extensions.mcp import MCPAdapter, MCPEnabledExtensions
+from assistant.infrastructure.docker.mcp import DEFAULT_ALLOWED_TOOLS, DEFAULT_SERVER_ID, DockerMCPRuntime
 from assistant.infrastructure.docker.runtime import ContainerLimits, DockerContainerRuntime
 from assistant.infrastructure.docker.workspace import DockerWorkspaceBackend
 from assistant.infrastructure.litellm.gateway import LiteLLMGateway
@@ -92,6 +94,31 @@ def _configure_logging(level_name: str) -> None:
     logging.basicConfig(level=level, handlers=[handler], force=True)
 
 
+async def _build_mcp_extensions(
+    workspace: DockerWorkspaceBackend,
+    runtime: DockerMCPRuntime,
+    settings: Settings,
+) -> WorkspaceExtensions | MCPEnabledExtensions:
+    fallback = WorkspaceExtensions(workspace)
+    deadline = Deadline.after(settings.docker.timeout)
+    try:
+        profile = await runtime.verify_ready(
+            image=settings.docker.mcp_image,
+            server_id=DEFAULT_SERVER_ID,
+            allowed_tools=DEFAULT_ALLOWED_TOOLS,
+            deadline=deadline,
+        )
+        adapter = MCPAdapter(runtime)
+        tools = await adapter.discover(profile, deadline=deadline)
+    except FatalExecutionError:
+        raise
+    except AssistantError as exc:
+        _log.warning("mcp_startup_unavailable", extra={"reason": exc.failure.message})
+        return fallback
+
+    return MCPEnabledExtensions(workspace, adapter, tools)
+
+
 async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatchdog) -> None:
     pool = PostgresPool(settings.database_url)
     gateway = LiteLLMGateway(settings.gateway.base_url, settings.gateway.api_key)
@@ -109,6 +136,7 @@ async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatch
         cleanup_timeout=settings.docker.cleanup_timeout,
     )
     runtime = DockerContainerRuntime(limits=docker_limits)
+    mcp_runtime = DockerMCPRuntime(limits=docker_limits)
     workspace = DockerWorkspaceBackend(
         {settings.authorization.workspace_id: settings.docker.workspace},
         image=settings.docker.sandbox_image,
@@ -128,9 +156,10 @@ async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatch
                     raise
                 _log.error("agent_worker_blocked", extra={"reason": exc.failure.message})
 
+        extensions = await _build_mcp_extensions(workspace, mcp_runtime, settings)
+
         chat_id = settings.telegram.chat_id if settings.telegram is not None else None
         store = PostgresStore(pool, settings.database_url, telegram_chat_id=chat_id)
-        extensions = UnavailableExtensions()
         reminders = ReminderService(store, configured=settings.telegram is not None)
         dispatcher = ToolDispatcher(workspace, extensions, reminders, store, store)
 
@@ -146,9 +175,11 @@ async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatch
         loop = AgentLoop(gateway, context, dispatcher, max_output=settings.gateway.context.output)
 
         def docker_blocked_reason() -> str | None:
-            if not runtime.is_blocked:
-                return None
-            return runtime.blocked_reason or "Docker runtime is blocked pending operator cleanup."
+            if runtime.is_blocked:
+                return runtime.blocked_reason or "Docker runtime is blocked pending operator cleanup."
+            if mcp_runtime.is_blocked:
+                return mcp_runtime.blocked_reason or "MCP runtime is blocked pending operator cleanup."
+            return None
 
         worker = Worker(
             store,

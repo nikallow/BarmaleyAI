@@ -112,7 +112,7 @@ class ToolDispatcher:
 
         if _is_workspace_operation(name) and name != "shell_run":
             changed = await self._extensions.ensure_instructions(
-                scope, string_arg(args, "path"), state, deadline=deadline
+                scope, string_arg(args, "path"), state, is_directory=name == "file_tree", deadline=deadline
             )
             if changed and name == "file_replace":
                 return _error(call_id, "failed", "instructions_required", "Review newly loaded workspace instructions")

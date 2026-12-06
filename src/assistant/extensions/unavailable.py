@@ -26,7 +26,10 @@ class UnavailableExtensions(Extensions):
         return ExtensionState()
 
     @override
-    async def ensure_instructions(self, scope: Scope, path: str, state: ExtensionState, *, deadline: Deadline) -> bool:
+    async def ensure_instructions(
+        self, scope: Scope, path: str, state: ExtensionState, *, is_directory: bool, deadline: Deadline
+    ) -> bool:
+        del scope, path, state, is_directory, deadline
         return False
 
     @override

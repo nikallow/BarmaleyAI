@@ -83,6 +83,8 @@ ignore = [
 "src/assistant/infrastructure/docker/runtime.py" = ["too-many-arguments"]
 # One PostgreSQL adapter implements the existing persistence ports used by the composition root.
 "src/assistant/infrastructure/postgres/store.py" = ["too-many-public-methods"]
+# External JSON and schema validation preserves ValueError for invalid payloads.
+"src/assistant/tools/validation.py" = ["type-check-without-type-error"]
 # Direct tests of terminal output, retry idempotency, and effect classification.
 "tests/unit/test_cli.py" = ["import-private-name"]
 "tests/unit/test_sandbox.py" = ["import-private-name"]

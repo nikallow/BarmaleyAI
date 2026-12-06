@@ -8,6 +8,7 @@ from assistant.domain.json import Json, Object, encode_json, object_value, parse
 
 type Kind = Literal["string", "integer", "boolean"]
 type Normalizer = Callable[[Object], Object]
+type ArgumentValidator = Callable[[str], Object]
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,26 +124,50 @@ class ToolDefinition:
     approval: bool = False
     normalize: Normalizer | None = None
     max_argument_bytes: int = 65536
+    argument_schema: Object | None = None
+    argument_validator: ArgumentValidator | None = None
+
+    def __post_init__(self) -> None:
+        if (self.argument_schema is None) != (self.argument_validator is None):
+            msg = "Custom argument schemas require a matching validator"
+            raise ValueError(msg)
+        if self.argument_schema is not None and self.parameters:
+            msg = "Custom argument schemas cannot be combined with catalog parameters"
+            raise ValueError(msg)
 
     def schema(self) -> Object:
-        properties: Object = {parameter.name: parameter.schema() for parameter in self.parameters}
-        required: list[Json] = [parameter.name for parameter in self.parameters if parameter.required]
+        if self.argument_schema is not None:
+            parameters = self.argument_schema
+        else:
+            properties: Object = {parameter.name: parameter.schema() for parameter in self.parameters}
+            required: list[Json] = [parameter.name for parameter in self.parameters if parameter.required]
+            parameters = {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": False,
+            }
 
         return {
             "type": "function",
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": {
-                    "type": "object",
-                    "properties": properties,
-                    "required": required,
-                    "additionalProperties": False,
-                },
+                "parameters": parameters,
             },
         }
 
     def validate(self, raw: str) -> Object:
+        if self.argument_validator is not None:
+            if len(raw.encode("utf-8")) > self.max_argument_bytes:
+                msg = "Tool arguments exceed byte limit"
+                raise ValueError(msg)
+            normalized = self.argument_validator(raw)
+            if len(encode_json(normalized).encode("utf-8")) > self.max_argument_bytes:
+                msg = "Normalized arguments exceed byte limit"
+                raise ValueError(msg)
+            return normalized
+
         args = object_value(parse_json(raw, max_bytes=self.max_argument_bytes))
         if args.keys() - {p.name for p in self.parameters}:
             msg = "Unknown tool arguments"

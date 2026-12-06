@@ -1,26 +1,31 @@
 import asyncio
+import sys
 from collections.abc import Awaitable, Callable
 from json import dumps
 from uuid import UUID, uuid4
 
-from ..ports import StoreConflictError, StoreNotFoundError, StoreUnavailableError
-from ..runtime import AuthorizationError, RuntimeSettings
-from ..service import AgentService
-from ..types import COMPLETED_EFFECTS_WARNING, MessageRecord, Proposal, TaskRef, TaskView
+from assistant.application.memory import MemoryService
+from assistant.application.service import ApplicationService
+from assistant.channels.session import ChannelSession
+from assistant.domain.errors import AssistantError, ConflictError, UnavailableError
+from assistant.domain.identity import RequestKey
+from assistant.domain.memory import MessageRef, Visibility
+from assistant.domain.tasks import Proposal, TaskView
 
-_HELP = """/new [title]              Create and select a conversation
-/list                     List conversations
-/use <conversation_id>    Select a conversation
-/history                  Show the selected conversation's history
-/status <task_id>         Show a task's status and result
-/cancel <task_id>         Request task cancellation
-/confirm <proposal_id>    Review and approve a proposed action (unavailable in demo mode)
-/help                     Show this help
-/exit                     Close the client
+_HELP = """/new [title]                       Create and select a conversation
+/list                              List conversations
+/use <conversation_id>             Select a conversation
+/history                           Show the selected conversation's history
+/status <task_id>                  Show a task's status and result
+/cancel <task_id>                  Request task cancellation
+/confirm <proposal_id>             Review and approve a proposed action
+/remember <seq> [owner|conversation]  Save a history message to memory
+/help                              Show this help
+/exit                              Close the client
 Enter text to submit a turn. Ctrl+C stops waiting. Use /cancel to cancel a task."""
 
-_TERMINAL_ESCAPES = {code: f"\\x{code:02x}" for code in (*range(0x20), *range(0x7F, 0xA0)) if code not in (0x09, 0x0A)}
-# Directional controls can also change the apparent order of tool arguments.
+_TERMINAL_ESCAPES = {code: f"\\x{code:02x}" for code in (*range(0x20), *range(0x7F, 0xA0)) if code not in {0x09, 0x0A}}
+# Directional controls can change the apparent order of tool arguments.
 _TERMINAL_ESCAPES.update(
     {code: f"\\u{code:04x}" for code in (0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A))}
 )
@@ -28,18 +33,25 @@ _TERMINAL_ESCAPES.update(
 
 class CLI:
     def __init__(
-        self, service: AgentService, settings: RuntimeSettings, workspace_id: str, *, demo: bool = False
+        self,
+        service: ApplicationService,
+        *,
+        owner_id: str,
+        memory: MemoryService | None = None,
+        poll_interval: float = 0.5,
     ) -> None:
         self._service = service
-        self._actor = settings.owner
-        self._workspace_id = workspace_id
-        self._grants = settings.workspaces[workspace_id].allowed_grants
-        self._poll_interval = settings.poll_interval
-        self._demo = demo
-        self._conversation_id: str | None = None
+        self._owner_id = owner_id
+        self._memory = memory
+        self._poll_interval = poll_interval
+        self._session = ChannelSession()
+
+    def _request_key(self, key: str | None = None) -> RequestKey:
+        return RequestKey(owner_id=self._owner_id, channel="cli", key=key or str(uuid4()))
 
     def run(self, runner: asyncio.Runner) -> None:
         _write("BarmaleyAI. Use /new or /use to select a conversation, or /help for commands.")
+
         while True:
             try:
                 line = input("> ")
@@ -56,120 +68,155 @@ class CLI:
                 return
 
             try:
-                result = runner.run(self._handle_line(line))
-                if isinstance(result, Proposal):
-                    _print_proposal(result)
-                    if input("Type yes to confirm: ").strip() != "yes":
-                        _write("Approval declined.")
-                        continue
-
-                    result = runner.run(self._confirm(result.id))
-
-                if result is not None:
-                    _write(f"Submitted task {result.id}.", flush=True)
-                    runner.run(self._wait(result))
+                self._present_result(runner, runner.run(self._handle_line(line)))
             except EOFError:
                 _write()
                 return
             except KeyboardInterrupt:
                 _write("\nInterrupted. Submitted tasks continue. Use /status or /cancel with the task ID.")
-            except (StoreNotFoundError, StoreConflictError, AuthorizationError, ValueError) as exc:
-                _write(f"Error: {exc}")
-            except StoreUnavailableError as exc:
+            except UnavailableError as exc:
                 _write(f"Error: {exc} Use /list or /status to check persisted state.")
+            except (AssistantError, ConflictError, ValueError) as exc:
+                _write(f"Error: {exc}")
 
-    async def _handle_line(self, line: str) -> TaskRef | Proposal | None:
+    def _present_result(self, runner: asyncio.Runner, result: int | Proposal | None) -> None:
+        if isinstance(result, Proposal):
+            _print_proposal(result)
+            if input("Type yes to confirm: ").strip() != "yes":
+                _write("Approval declined.")
+                return
+
+            result = runner.run(self._confirm(result.id))
+
+        if isinstance(result, int):
+            _write(f"Submitted task {result}.", flush=True)
+            runner.run(self._wait(result))
+
+    async def _handle_line(self, line: str) -> int | Proposal | None:
         if not line.lstrip().startswith("/"):
-            conversation_id = self._selected_conversation()
+            conversation_id = self._session.require_conversation()
 
-            async def submit(delivery_key: str) -> TaskRef:
-                return await self._service.submit(
-                    self._actor,
-                    conversation_id,
-                    source="cli",
-                    delivery_key=delivery_key,
-                    text=line,
-                    grants=self._grants,
-                )
+            async def submit(request: RequestKey) -> int:
+                return await self._service.submit(request, conversation_id, line)
 
-            return await _deliver(submit)
+            return await _deliver(self._owner_id, submit)
 
         parts = line.strip().split(maxsplit=1)
         command = parts[0]
         argument = parts[1] if len(parts) == 2 else ""
-        if argument and command in {"/list", "/history", "/help", "/exit"}:
-            raise ValueError(f"Usage: {command}")
 
+        if argument and command in {"/list", "/history", "/help", "/exit"}:
+            msg = f"Usage: {command}"
+            raise ValueError(msg)
+
+        return await self._handle_command(command, argument)
+
+    async def _handle_command(self, command: str, argument: str) -> Proposal | None:
         match command:
             case "/new":
-                conversation = await self._service.create_conversation(
-                    self._actor, title=argument or "New conversation", workspace_id=self._workspace_id
-                )
-                self._conversation_id = conversation.id
-                _write(f"Selected {conversation.id}  {conversation.title}")
+                await self._new_conversation(argument or "New conversation")
             case "/list":
-                conversations = await self._service.list_conversations(self._actor)
-                if not conversations:
-                    _write("No conversations. Use /new to start one.")
-
-                for conversation in conversations:
-                    selected = "*" if conversation.id == self._conversation_id else " "
-                    _write(f"{selected} {conversation.id}  {conversation.title}")
+                await self._list_conversations()
             case "/use":
-                conversation_id = _uuid_argument(argument, "/use <conversation_id>")
-                conversations = await self._service.list_conversations(self._actor)
-                for conversation in conversations:
-                    if conversation.id == conversation_id:
-                        self._conversation_id = conversation.id
-                        _write(f"Selected {conversation.id}  {conversation.title}")
-                        break
-                else:
-                    raise StoreNotFoundError("Conversation not found")
+                await self._select_conversation(_uuid_argument(argument, "/use <conversation_id>"))
             case "/history":
                 await self._history()
             case "/status":
                 task_id = _task_argument(argument, "/status")
-                _print_task(await self._service.get_task(self._actor, task_id))
+                _print_task(await self._service.status(self._owner_id, task_id))
             case "/cancel":
-                task_id = _task_argument(argument, "/cancel")
-                status = await self._service.cancel(self._actor, task_id)
-                if status == "running":
-                    _write(f"Cancellation requested for task {task_id}.")
-                else:
-                    _print_task(await self._service.get_task(self._actor, task_id))
+                await self._cancel(_task_argument(argument, "/cancel"))
             case "/confirm":
-                if self._demo:
-                    raise ValueError("Approval confirmation is unavailable in demo mode")
-
                 proposal_id = _uuid_argument(argument, "/confirm <proposal_id>")
-                return await self._service.get_proposal(self._actor, proposal_id)
+                return await self._service.proposal(self._owner_id, proposal_id)
+            case "/remember":
+                await self._remember(argument)
             case "/help":
                 _write(_HELP)
             case _:
-                raise ValueError("Unknown command. Use /help.")
+                msg = "Unknown command. Use /help."
+                raise ValueError(msg)
 
         return None
 
-    async def _confirm(self, proposal_id: str) -> TaskRef:
-        async def confirm(delivery_key: str) -> TaskRef:
-            return await self._service.confirm(self._actor, proposal_id, source="cli", delivery_key=delivery_key)
+    async def _new_conversation(self, title: str) -> None:
+        async def create(request: RequestKey) -> UUID:
+            conversation = await self._service.create_conversation(request, title)
 
-        return await _deliver(confirm)
+            _write(f"Selected {conversation.id}  {conversation.title}")
+            return conversation.id
 
-    def _selected_conversation(self) -> str:
-        if self._conversation_id is None:
-            raise ValueError("Select a conversation with /new or /use first")
+        self._session.active_conversation = await _deliver(self._owner_id, create)
 
-        return self._conversation_id
+    async def _list_conversations(self) -> None:
+        conversations = await self._service.list_conversations(self._owner_id)
+        if not conversations:
+            _write("No conversations. Use /new to start one.")
+
+        for conversation in conversations:
+            selected = "*" if conversation.id == self._session.active_conversation else " "
+            _write(f"{selected} {conversation.id}  {conversation.title}")
+
+    async def _select_conversation(self, conversation_id: UUID) -> None:
+        for conversation in await self._service.list_conversations(self._owner_id):
+            if conversation.id == conversation_id:
+                self._session.active_conversation = conversation.id
+                _write(f"Selected {conversation.id}  {conversation.title}")
+                return
+
+        raise AssistantError(code="conversation_not_found", message="Conversation not found")
+
+    async def _cancel(self, task_id: int) -> None:
+        view = await self._service.cancel(self._request_key(), task_id)
+        if view.status == "running":
+            _write(f"Cancellation requested for task {task_id}.")
+        else:
+            _print_task(view)
+
+    async def _confirm(self, proposal_id: UUID) -> int:
+        async def confirm(request: RequestKey) -> int:
+            return await self._service.confirm(request, proposal_id)
+
+        return await _deliver(self._owner_id, confirm)
+
+    async def _remember(self, argument: str) -> None:
+        if self._memory is None:
+            msg = "memory_unavailable"
+            raise AssistantError(msg, "Memory service is not configured")
+
+        tokens = argument.split()
+        if not tokens or len(tokens) > 2:
+            msg = "Usage: /remember <seq> [conversation|owner]"
+            raise ValueError(msg)
+
+        seq = _task_argument(tokens[0], "/remember")
+        visibility: Visibility = "conversation"
+        if len(tokens) == 2:
+            if tokens[1] == "owner":
+                visibility = "owner"
+            elif tokens[1] != "conversation":
+                msg = "Visibility must be 'conversation' or 'owner'"
+                raise ValueError(msg)
+
+        conversation_id = self._session.require_conversation()
+        record = await self._memory.remember(
+            self._request_key(),
+            MessageRef(conversation_id=conversation_id, seq=seq),
+            visibility,
+        )
+
+        _write(f"Saved memory {record.id} ({record.visibility}, dim={record.dimension}).")
 
     async def _history(self) -> None:
-        items = await self._service.list_history(self._actor, self._selected_conversation())
+        conversation_id = self._session.require_conversation()
+        items = await self._service.history(self._owner_id, conversation_id)
         if not items:
             _write("No history yet.")
+            return
 
         for item in items:
             prefix = f"{item.seq}  Task {item.task_id}"
-            if isinstance(item, MessageRecord):
+            if item.kind == "message":
                 role = item.data.get("role")
                 content = item.data.get("content")
                 if isinstance(role, str) and isinstance(content, str) and item.data.keys() == {"role", "content"}:
@@ -177,65 +224,63 @@ class CLI:
                 else:
                     _write(f"{prefix}  Message: {dumps(item.data, ensure_ascii=False)}")
             else:
-                _write(f"{prefix}  Event: {item.name} {item.tool_name} (proposal {item.proposal_id})")
-                if item.result is not None:
-                    _write(item.result)
-                if item.error_code is not None:
-                    _write(f"  {item.error_code}")
+                name = item.data.get("name", "event")
+                _write(f"{prefix}  Event: {name} {dumps(item.data, ensure_ascii=False)}")
 
-    async def _wait(self, task: TaskRef) -> None:
+    async def _wait(self, task_id: int) -> None:
         while True:
-            view = await self._service.get_task(self._actor, task.id)
-            if view.status not in ("queued", "running"):
+            view = await self._service.status(self._owner_id, task_id)
+            if view.status not in {"queued", "running"}:
                 _print_task(view)
                 return
 
             await asyncio.sleep(self._poll_interval)
 
 
-async def _deliver(send: Callable[[str], Awaitable[TaskRef]]) -> TaskRef:
-    key = str(uuid4())
+async def _deliver[T](owner_id: str, send: Callable[[RequestKey], Awaitable[T]]) -> T:
+    request = RequestKey(owner_id=owner_id, channel="cli", key=str(uuid4()))
+
     try:
-        return await send(key)
-    except StoreUnavailableError as exc:
-        if not exc.retryable:
-            raise
-
-        # A lost response can hide a committed submission. Retry only the idempotent enqueue.
-        return await send(key)
+        return await send(request)
+    except UnavailableError:
+        # A lost response can hide a committed submission. Retry only the idempotent operation with the same key.
+        return await send(request)
 
 
-def _uuid_argument(argument: str, usage: str) -> str:
+def _uuid_argument(argument: str, usage: str) -> UUID:
     try:
-        return str(UUID(argument))
+        return UUID(argument)
     except ValueError:
-        raise ValueError(f"Usage: {usage} (expected UUID)") from None
+        msg = f"Usage: {usage} (expected UUID)"
+        raise ValueError(msg) from None
 
 
-def _task_argument(argument: str, command: str) -> str:
+def _task_argument(argument: str, command: str) -> int:
     if not argument.isascii() or not argument.isdecimal() or len(argument) > 19 or not 0 < int(argument) < 2**63:
-        raise ValueError(f"Usage: {command} <task_id> (expected positive integer)")
+        msg = f"Usage: {command} <id> (expected positive integer)"
+        raise ValueError(msg)
 
-    return argument
+    return int(argument)
 
 
 def _print_task(view: TaskView) -> None:
-    error = f" ({view.error_code})" if view.error_code else ""
+    error = f" ({view.error_code})" if view.error_code not in {None, ""} else ""
     requested = " (cancellation requested)" if view.status == "running" and view.cancel_requested else ""
+
     _write(f"Task {view.id}: {view.status}{error}{requested}  [conversation {view.conversation_id}]")
     if view.final_text is not None:
         _write(view.final_text)
-    if view.completed_effects and view.status in ("failed", "cancelled", "uncertain"):
-        _write(f"Warning: {COMPLETED_EFFECTS_WARNING}")
     if view.status == "uncertain":
         _write("Warning: External actions may have occurred. Check their outcome before repeating the request.")
 
 
 def _print_proposal(proposal: Proposal) -> None:
-    preview = proposal.preview if isinstance(proposal.preview, str) else dumps(proposal.preview, ensure_ascii=False)
+    preview = dumps(proposal.preview, ensure_ascii=False)
     _write(f"Proposal {proposal.id}\nTool: {proposal.tool_name}\nPreview:\n{preview}")
     _write(f"Stored arguments:\n{proposal.arguments_json}")
 
 
 def _write(text: str = "", *, flush: bool = False) -> None:
-    print(text.translate(_TERMINAL_ESCAPES), flush=flush)
+    sys.stdout.write(text.translate(_TERMINAL_ESCAPES) + "\n")
+    if flush:
+        sys.stdout.flush()

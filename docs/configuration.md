@@ -2,7 +2,7 @@
 
 Настройки загружаются и валидируются при запуске. Каждый компонент получает только необходимые ему параметры. Модель не управляет конфигурацией. Секреты не коммитятся, не передаются в контейнеры и не включаются в диагностический вывод.
 
-Ниже описаны группы настроек и согласованные значения. Это не готовый `.env.example`. Точные имена новых переменных и правила преобразования в Python определяются вместе с архитектурой реализации.
+Настройки приложения перечислены в корневом `.env.example` и разбираются `src/assistant/config.py`. Compose использует `deploy/.env.example`. Эти два окружения разделяют секреты приложения и LiteLLM.
 
 ## Группы настроек
 
@@ -84,3 +84,20 @@
 | Вложенность JSON | 16 |
 
 Shell выбирается при запуске: `bash` или `pwsh`. Образы предварительно подготавливаются оператором, затем runtime закрепляет их по immutable local ID. Изменение политики, workspace или оболочки должно отражаться в версии соответствующей привязки, чтобы старое подтверждение нельзя было исполнить в новой среде.
+
+## Имена переменных
+
+| Настройка | Переменные |
+| --- | --- |
+| Owner и workspace | `ASSISTANT_OWNER_ID`, `ASSISTANT_WORKSPACE_ID`, `ASSISTANT_WORKSPACE_PATH` |
+| Время и локальное состояние | `ASSISTANT_TIMEZONE`, `ASSISTANT_EXECUTION_SECONDS`, `ASSISTANT_STATE_DIR` |
+| Авторизация | `ASSISTANT_ALLOWED_GRANTS`, `ASSISTANT_POLICY_VERSION`, `ASSISTANT_WORKSPACE_VERSION` |
+| База | `ASSISTANT_DATABASE_URL` |
+| Model Gateway | `LITELLM_BASE_URL`, `LITELLM_API_KEY` |
+| Контекст | `ASSISTANT_CONTEXT_WINDOW`, `ASSISTANT_MAX_OUTPUT`, `ASSISTANT_CONTEXT_RESERVE`, `ASSISTANT_SUMMARY_OUTPUT` |
+| Embedding | `ASSISTANT_EMBEDDING_MODEL`, `ASSISTANT_EMBEDDING_SPACE` |
+| Контейнеры | `ASSISTANT_SHELL`, `ASSISTANT_SANDBOX_IMAGE`, `ASSISTANT_MCP_IMAGE`, `ASSISTANT_CONTAINER_*` |
+| Telegram | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_USER_ID`, `TELEGRAM_CHAT_ID` |
+| Наблюдаемость | `ASSISTANT_LOG_LEVEL`, `OTEL_EXPORTER_OTLP_ENDPOINT` |
+
+Context window задаётся оператором по фактической модели. Embedding alias и space задаются вместе или оба остаются пустыми. Space должен однозначно определять совместимость векторов, включая размерность и ревизию модели. В отдельной конфигурации LiteLLM добавляется маршрут embeddings только после проверки API. Команда check-config проверяет синтаксис настроек, а не доступность внешних сервисов.

@@ -1,1242 +1,2216 @@
-from asyncio import CancelledError, Task, create_task, gather, shield, timeout, wait
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
-from datetime import datetime
-from functools import partial
-from json import dumps
-from math import isfinite
+from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
+from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import UUID, uuid4
 
 from pgvector import Vector
 from pgvector.psycopg import register_vector_async
-from psycopg import AsyncConnection, Error, IsolationLevel, OperationalError
-from psycopg.errors import QueryCanceled
-from psycopg.rows import TupleRow, class_row
-from psycopg.sql import SQL, Composable
-from psycopg.types.json import Json as PgJson
-from psycopg_pool import AsyncConnectionPool, PoolTimeout
+from psycopg import AsyncConnection, errors
+from psycopg.rows import DictRow, dict_row
+from psycopg.types.json import Jsonb
+from psycopg_pool import PoolTimeout
 
-from ...application.ports import (
-    StoreConflictError,
-    StoreNotFoundError,
-    StoreUnavailableError,
-    WorkerGuardError,
-    WorkerQueue,
-)
-from ...domain import (
-    CANCELLED_AFTER_EFFECTS,
-    COMPLETED_EFFECTS_WARNING,
-    Actor,
-    ApplicationEvent,
-    ApprovedEffect,
-    Channel,
-    Conversation,
-    ConversationItem,
-    DeliveryRequest,
-    EffectAuthorization,
-    EffectEventName,
-    EffectIntent,
-    EffectJob,
-    EffectOutcome,
-    EffectRecord,
-    EffectStatus,
+from assistant.application.ports import WorkerQueue
+from assistant.domain.delivery import Delivery, SendResult
+from assistant.domain.errors import AssistantError, ConflictError, FatalExecutionError, PersistenceError
+from assistant.domain.identity import Authorization, Channel, Grant, RequestKey, Scope
+from assistant.domain.json import Json, Object, encode_json, fingerprint, object_value
+from assistant.domain.memory import (
     Embedding,
+    HistoryItem,
     HistorySnapshot,
-    Job,
-    Json,
     MemoryHit,
     MemoryRecord,
-    MemoryVisibility,
-    MessageRecord,
     MessageRef,
-    Obj,
-    Proposal,
-    Scope,
-    SubmitRequest,
     Summary,
-    TargetOS,
-    TaskKind,
+    Visibility,
+)
+from assistant.domain.reminders import Reminder, ReminderDraft, ReminderState
+from assistant.domain.tasks import (
+    Conversation,
+    EffectJob,
+    Job,
+    Proposal,
     TaskOutcome,
-    TaskRef,
     TaskStatus,
     TaskView,
     TerminalStatus,
     TurnJob,
+    reconcile_status,
 )
+from assistant.domain.tools import EffectIntent, EffectObservation, EffectStatus, KnownEffectStatus, OperationResult
+from assistant.infrastructure.postgres import queries
+from assistant.infrastructure.postgres.pool import PostgresPool
 
-_CONVERSATION_COLUMNS = SQL("id::text, owner_id, title, workspace_id, target_os, last_seq, created_at")
-_TASK_VIEW_COLUMNS = SQL(
-    "id::text, conversation_id::text, text, status, cancel_requested, final_text, error_code, "
-    "created_at, deadline_at, started_at, finished_at, kind, source, proposal_id::text"
-)
-_SCOPED_TASK_COLUMNS = SQL(
-    "id::text, conversation_id::text, owner_id, workspace_id, target_os, grants, text, deadline_at, "
-    "source, kind, proposal_id::text, status, cancel_requested"
-)
-_EFFECT_COLUMNS = SQL("id::text, task_id::text, invocation_key, tool_name, status, created_at, finished_at")
-_WORKER_LOCK = (0x4241524D, 0x574F524B)  # BARM / WORK
-_POOL_TIMEOUT = 5
-_SQL_TIMEOUT = 3
-_UNRESOLVED_EFFECTS: tuple[EffectStatus, ...] = ("pending", "uncertain")
+ADVISORY_LOCK_CLASS_ID = 0x4241524D
+ADVISORY_LOCK_OBJ_ID = 0x574F524B
 
 
-@dataclass(frozen=True)
-class _TaskInput:
-    id: str
-    conversation_id: UUID
-    text: str | None
-    grants: list[str]
+def _map_pg_error(exc: BaseException) -> PersistenceError:
+    if isinstance(exc, PoolTimeout):
+        return PersistenceError("store_unavailable", "Database connection pool timed out")
+    if isinstance(exc, (errors.QueryCanceled, TimeoutError)):
+        return PersistenceError("store_unavailable", "Database operation timed out")
+    if isinstance(exc, (errors.OperationalError, errors.InterfaceError)):
+        return PersistenceError("store_unavailable", "Database connection failed")
+    return PersistenceError("store_unavailable", f"Database error: {exc}")
 
 
-@dataclass(frozen=True)
-class _ScopedTask:
-    id: str
-    conversation_id: str
-    owner_id: str
-    workspace_id: str
-    target_os: TargetOS
-    grants: list[str]
-    text: str | None
-    deadline_at: datetime
-    source: Channel
-    kind: TaskKind
-    proposal_id: str | None
-    status: TaskStatus
-    cancel_requested: bool
+@contextmanager
+def _translate_store_errors() -> Generator[None]:
+    try:
+        yield
+    except (PoolTimeout, errors.OperationalError, errors.InterfaceError, errors.QueryCanceled, TimeoutError) as exc:
+        raise _map_pg_error(exc) from exc
 
-    @property
-    def scope(self) -> Scope:
-        return Scope(
-            owner=self.owner_id,
-            conversation=self.conversation_id,
-            task=self.id,
-            workspace=self.workspace_id,
-            target_os=self.target_os,
-            grants=frozenset(self.grants),
+
+def _str(row: Mapping[str, object], key: str) -> str:
+    val = row[key]
+    if not isinstance(val, str):
+        msg = f"Expected str for column {key}"
+        raise TypeError(msg)
+
+    return val
+
+
+def _opt_str(row: Mapping[str, object], key: str) -> str | None:
+    val = row[key]
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        msg = f"Expected str | None for column {key}"
+        raise TypeError(msg)
+
+    return val
+
+
+def _int(row: Mapping[str, object], key: str) -> int:
+    val = row[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        msg = f"Expected int for column {key}"
+        raise TypeError(msg)
+
+    return val
+
+
+def _bool(row: Mapping[str, object], key: str) -> bool:
+    val = row[key]
+    if not isinstance(val, bool):
+        msg = f"Expected bool for column {key}"
+        raise TypeError(msg)
+
+    return val
+
+
+def _float(row: Mapping[str, object], key: str) -> float:
+    val = row[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        msg = f"Expected float for column {key}"
+        raise TypeError(msg)
+
+    return float(val)
+
+
+def _uuid(row: Mapping[str, object], key: str) -> UUID:
+    val = row[key]
+    if isinstance(val, UUID):
+        return val
+    if isinstance(val, str):
+        return UUID(val)
+
+    msg = f"Expected UUID for column {key}"
+    raise TypeError(msg)
+
+
+def _dt(row: Mapping[str, object], key: str) -> datetime:
+    val = row[key]
+    if not isinstance(val, datetime):
+        msg = f"Expected datetime for column {key}"
+        raise TypeError(msg)
+
+    return val
+
+
+def _opt_dt(row: Mapping[str, object], key: str) -> datetime | None:
+    val = row[key]
+    if val is None:
+        return None
+    if not isinstance(val, datetime):
+        msg = f"Expected datetime | None for column {key}"
+        raise TypeError(msg)
+
+    return val
+
+
+def _channel(raw: str) -> Channel:
+    if raw == "cli":
+        return "cli"
+    if raw == "telegram":
+        return "telegram"
+
+    msg = f"Invalid channel: {raw}"
+    raise ValueError(msg)
+
+
+def _task_kind(raw: str) -> Literal["turn", "effect"]:
+    if raw == "turn":
+        return "turn"
+    if raw == "effect":
+        return "effect"
+
+    msg = f"Invalid task kind: {raw}"
+    raise ValueError(msg)
+
+
+def _task_status(raw: str) -> TaskStatus:
+    if raw == "queued":
+        return "queued"
+    if raw == "running":
+        return "running"
+    if raw == "completed":
+        return "completed"
+    if raw == "failed":
+        return "failed"
+    if raw == "cancelled":
+        return "cancelled"
+    if raw == "uncertain":
+        return "uncertain"
+
+    msg = f"Invalid task status: {raw}"
+    raise ValueError(msg)
+
+
+def _effect_status(raw: str) -> EffectStatus:
+    if raw == "pending":
+        return "pending"
+    if raw == "succeeded":
+        return "succeeded"
+    if raw == "failed":
+        return "failed"
+    if raw == "uncertain":
+        return "uncertain"
+
+    msg = f"Invalid effect status: {raw}"
+    raise ValueError(msg)
+
+
+def _visibility(raw: str) -> Visibility:
+    if raw == "conversation":
+        return "conversation"
+    if raw == "owner":
+        return "owner"
+
+    msg = f"Invalid visibility: {raw}"
+    raise ValueError(msg)
+
+
+def _grants(raw: object) -> frozenset[Grant]:
+    if not isinstance(raw, list):
+        msg = "Expected grants list"
+        raise TypeError(msg)
+
+    result: set[Grant] = set()
+    for item in raw:
+        if item == "file.write":
+            result.add("file.write")
+        elif item == "shell.execute":
+            result.add("shell.execute")
+        elif item == "reminder.write":
+            result.add("reminder.write")
+        else:
+            msg = f"Unknown grant: {item!r}"
+            raise ValueError(msg)
+
+    return frozenset(result)
+
+
+def _conversation_from_row(row: Mapping[str, object]) -> Conversation:
+    return Conversation(
+        id=_uuid(row, "id"),
+        owner_id=_str(row, "owner_id"),
+        title=_str(row, "title"),
+        workspace_id=_str(row, "workspace_id"),
+        last_seq=_int(row, "last_seq"),
+        created_at=_dt(row, "created_at"),
+    )
+
+
+def _task_view_from_row(row: Mapping[str, object]) -> TaskView:
+    return TaskView(
+        id=_int(row, "id"),
+        owner_id=_str(row, "owner_id"),
+        conversation_id=_uuid(row, "conversation_id"),
+        source=_channel(_str(row, "source")),
+        kind=_task_kind(_str(row, "kind")),
+        status=_task_status(_str(row, "status")),
+        queue_expires_at=_dt(row, "queue_expires_at"),
+        execution_deadline_at=_opt_dt(row, "execution_deadline_at"),
+        cancel_requested=_bool(row, "cancel_requested"),
+        final_text=_opt_str(row, "final_text"),
+        error_code=_opt_str(row, "error_code"),
+    )
+
+
+def _proposal_from_row(row: Mapping[str, object]) -> Proposal:
+    return Proposal(
+        id=_uuid(row, "id"),
+        origin_task_id=_int(row, "origin_task_id"),
+        conversation_id=_uuid(row, "conversation_id"),
+        owner_id=_str(row, "owner_id"),
+        tool_name=_str(row, "tool_name"),
+        arguments_json=encode_json(object_value(row["arguments"])),
+        preview_json=encode_json(object_value(row["preview"])),
+        authorization=Authorization(
+            workspace_id=_str(row, "workspace_id"),
+            grants=_grants(row["grants"]),
+            policy_version=_str(row, "policy_version"),
+            workspace_version=_str(row, "workspace_version"),
+        ),
+        expires_at=_dt(row, "expires_at"),
+    )
+
+
+def _history_item_from_row(row: Mapping[str, object]) -> HistoryItem:
+    raw_kind = _str(row, "kind")
+    kind: Literal["message", "event"] = "message" if raw_kind == "message" else "event"
+
+    return HistoryItem(
+        seq=_int(row, "seq"),
+        task_id=_int(row, "task_id"),
+        kind=kind,
+        data=object_value(row["data"]),
+    )
+
+
+def _reminder_from_row(row: Mapping[str, object]) -> Reminder:
+    status = _str(row, "status")
+    delivery_status = _opt_str(row, "delivery_status")
+    state: ReminderState
+    if status == "scheduled":
+        state = "scheduled"
+    elif status == "cancelled":
+        state = "cancelled"
+    elif delivery_status == "sent":
+        state = "delivered"
+    elif delivery_status == "failed":
+        state = "failed"
+    elif delivery_status == "uncertain":
+        state = "uncertain"
+    else:
+        state = "delivering"
+
+    return Reminder(
+        id=_uuid(row, "id"),
+        message=_str(row, "message"),
+        scheduled_at=_dt(row, "scheduled_at"),
+        timezone=_str(row, "timezone"),
+        state=state,
+    )
+
+
+async def _reserve_or_load_request(
+    conn: AsyncConnection[DictRow],
+    request: RequestKey,
+    *,
+    operation: str,
+    payload_fingerprint: str,
+) -> tuple[bool, str, Object | None]:
+    params = {
+        "owner_id": request.owner_id,
+        "channel": request.channel,
+        "request_key": request.key,
+        "operation": operation,
+        "fingerprint": payload_fingerprint,
+    }
+
+    inserted = await (await conn.execute(queries.RESERVE_REQUEST, params)).fetchone()
+    row = await (await conn.execute(queries.LOCK_REQUEST, params)).fetchone()
+
+    if row is None:
+        msg = "store_unavailable"
+        raise PersistenceError(msg, "Failed to lock incoming request row")
+    if inserted is not None:
+        return True, "reserved", None
+    if _str(row, "operation") != operation or _str(row, "payload_fingerprint") != payload_fingerprint:
+        msg = "request_conflict"
+        raise ConflictError(msg, "Request key was already used for a different operation or payload")
+
+    status = _str(row, "status")
+    raw_result = row["result"]
+    result = object_value(raw_result) if raw_result is not None else None
+    return False, status, result
+
+
+async def _finish_request(
+    conn: AsyncConnection[DictRow],
+    request: RequestKey,
+    *,
+    status: Literal["completed", "uncertain"],
+    result: Object,
+) -> None:
+    updated = await (
+        await conn.execute(
+            queries.FINISH_REQUEST,
+            {
+                "owner_id": request.owner_id,
+                "channel": request.channel,
+                "request_key": request.key,
+                "status": status,
+                "result": Jsonb(result),
+            },
+        )
+    ).fetchone()
+
+    if updated is None:
+        msg = "request_conflict"
+        raise ConflictError(msg, "Incoming request was not in reserved state")
+
+
+async def _append_history_items(
+    conn: AsyncConnection[DictRow],
+    *,
+    owner_id: str,
+    conversation_id: UUID,
+    task_id: int,
+    entries: Sequence[tuple[Literal["message", "event"], Object]],
+) -> int:
+    if not entries:
+        return 0
+
+    row = await (
+        await conn.execute(
+            queries.APPEND_HISTORY,
+            {"conversation_id": conversation_id, "owner_id": owner_id, "count": len(entries)},
+        )
+    ).fetchone()
+
+    if row is None:
+        msg = "conversation_not_found"
+        raise ConflictError(msg, "Conversation does not exist for owner")
+
+    end_seq = _int(row, "last_seq")
+    start_seq = end_seq - len(entries) + 1
+
+    for offset, (kind, data) in enumerate(entries):
+        await conn.execute(
+            """
+            INSERT INTO history_items (conversation_id, seq, task_id, kind, data)
+            VALUES (%(conversation_id)s, %(seq)s, %(task_id)s, %(kind)s, %(data)s)
+            """,
+            {
+                "conversation_id": conversation_id,
+                "seq": start_seq + offset,
+                "task_id": task_id,
+                "kind": kind,
+                "data": Jsonb(data),
+            },
         )
 
+    return end_seq
 
-@dataclass(frozen=True)
-class _ProposalAuthorization:
-    policy_version: str
-    workspace_version: str
-    grants: list[str]
+
+async def _enqueue_task_delivery(
+    conn: AsyncConnection[DictRow],
+    *,
+    task_id: int,
+    destination: int,
+    text: str,
+    buttons: Sequence[Object] = (),
+) -> None:
+    clean_text = text.strip() or "(empty)"
+    if len(clean_text) > 4096:
+        clean_text = clean_text[:4093] + "..."
+
+    await conn.execute(
+        """
+        INSERT INTO deliveries (id, task_id, destination, text, buttons)
+        VALUES (%(id)s, %(task_id)s, %(destination)s, %(text)s, %(buttons)s)
+        ON CONFLICT (task_id) DO NOTHING
+        """,
+        {
+            "id": uuid4(),
+            "task_id": task_id,
+            "destination": destination,
+            "text": clean_text,
+            "buttons": Jsonb(list(buttons)),
+        },
+    )
+
+
+def _known_effect_recovery_entries(
+    known_rows: Sequence[Mapping[str, object]],
+) -> tuple[list[tuple[Literal["message", "event"], Object]], list[str]]:
+    entries: list[tuple[Literal["message", "event"], Object]] = []
+    summaries: list[str] = []
+    for eff in known_rows:
+        eff_status = _effect_status(_str(eff, "status"))
+        tool_name = _str(eff, "tool_name")
+        eff_result = object_value(eff["result"])
+
+        entries.append(
+            (
+                "event",
+                {
+                    "name": "effect_result",
+                    "effect_id": str(_uuid(eff, "id")),
+                    "tool_name": tool_name,
+                    "effect": eff_status,
+                    "result": eff_result,
+                    "recovered": True,
+                },
+            )
+        )
+
+        path_val = eff_result.get("path")
+        label = f"{tool_name} ({path_val}): {eff_status}" if isinstance(path_val, str) else f"{tool_name}: {eff_status}"
+        summaries.append(label)
+
+    return entries, summaries
+
+
+class _PostgresWorkerQueue:
+    def __init__(self, conn: AsyncConnection[DictRow], *, telegram_chat_id: int | None) -> None:
+        self._conn = conn
+        self._telegram_chat_id = telegram_chat_id
+
+    async def check_ownership(self) -> None:
+        try:
+            row = await (
+                await self._conn.execute(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM pg_locks
+                        WHERE locktype = 'advisory'
+                          AND classid = %(class_id)s
+                          AND objid = %(obj_id)s
+                          AND objsubid = 2
+                          AND pid = pg_backend_pid()
+                          AND granted
+                    ) AS held
+                    """,
+                    {"class_id": ADVISORY_LOCK_CLASS_ID, "obj_id": ADVISORY_LOCK_OBJ_ID},
+                )
+            ).fetchone()
+        except (errors.OperationalError, errors.QueryCanceled, TimeoutError) as exc:
+            msg = "worker_ownership_lost"
+            raise FatalExecutionError(msg, f"Lost worker advisory lock connection: {exc}") from exc
+
+        if row is None or not _bool(row, "held"):
+            msg = "worker_ownership_lost"
+            raise FatalExecutionError(msg, "Worker advisory lock is no longer held")
+
+    async def recover(self) -> None:
+        await self.check_ownership()
+
+        with _translate_store_errors():
+            async with self._conn.transaction():
+                running_rows = await (
+                    await self._conn.execute("SELECT * FROM tasks WHERE status = 'running' ORDER BY id FOR UPDATE")
+                ).fetchall()
+
+                if not running_rows:
+                    return
+
+                await self._conn.execute(queries.RECOVER_PENDING_EFFECTS)
+                for row in running_rows:
+                    await self._recover_running_task(row)
+
+    async def _recover_running_task(self, row: Mapping[str, object]) -> None:
+        task_id = _int(row, "id")
+        owner_id = _str(row, "owner_id")
+        conv_id = _uuid(row, "conversation_id")
+        source = _channel(_str(row, "source"))
+        cancel_req = _bool(row, "cancel_requested")
+
+        status = await _reconcile_task_outcome(self._conn, task_id, "failed", cancel_req)
+        if status == "uncertain":
+            error_code = "interrupted_effects"
+        elif status == "cancelled":
+            error_code = "cancelled"
+        else:
+            error_code = "interrupted"
+
+        known_rows = await (
+            await self._conn.execute(
+                """
+                SELECT id, tool_name, status, result
+                FROM effects
+                WHERE task_id = %(task_id)s AND status IN ('succeeded', 'failed')
+                ORDER BY created_at, id
+                """,
+                {"task_id": task_id},
+            )
+        ).fetchall()
+
+        entries, known_summaries = _known_effect_recovery_entries(known_rows)
+        entries.append(("event", {"name": "task_recovered", "status": status, "error_code": error_code}))
+
+        await _append_history_items(
+            self._conn,
+            owner_id=owner_id,
+            conversation_id=conv_id,
+            task_id=task_id,
+            entries=entries,
+        )
+
+        await self._conn.execute(
+            queries.FINISH_TASK,
+            {
+                "task_id": task_id,
+                "status": status,
+                "final_text": None,
+                "error_code": error_code,
+                "cancel_requested": cancel_req,
+            },
+        )
+
+        if source == "telegram" and self._telegram_chat_id is not None:
+            delivery_text = f"Task {task_id} ended with status {status} ({error_code}) after restart."
+            if known_summaries:
+                delivery_text += f" Known effects: {', '.join(known_summaries)}."
+            await _enqueue_task_delivery(
+                self._conn,
+                task_id=task_id,
+                destination=self._telegram_chat_id,
+                text=delivery_text,
+            )
+
+    async def claim(self, *, execution_seconds: float) -> Job | None:
+        await self.check_ownership()
+
+        with _translate_store_errors():
+            async with self._conn.transaction():
+                expired_rows = await (await self._conn.execute(queries.EXPIRE_QUEUED)).fetchall()
+                for exp_row in expired_rows:
+                    exp_id = _int(exp_row, "id")
+                    task_row = await (
+                        await self._conn.execute("SELECT * FROM tasks WHERE id = %(id)s", {"id": exp_id})
+                    ).fetchone()
+
+                    if task_row is None:
+                        continue
+
+                    updated = await (await self._conn.execute(queries.EXPIRE_TASK, {"task_id": exp_id})).fetchone()
+
+                    if updated is None:
+                        continue
+
+                    await _append_history_items(
+                        self._conn,
+                        owner_id=_str(task_row, "owner_id"),
+                        conversation_id=_uuid(task_row, "conversation_id"),
+                        task_id=exp_id,
+                        entries=[("event", {"name": "task_expired", "error_code": "queue_expired"})],
+                    )
+
+                    if _channel(_str(task_row, "source")) == "telegram" and self._telegram_chat_id is not None:
+                        await _enqueue_task_delivery(
+                            self._conn,
+                            task_id=exp_id,
+                            destination=self._telegram_chat_id,
+                            text=f"Task {exp_id} expired while waiting in the queue.",
+                        )
+
+                next_row = await (await self._conn.execute(queries.LOCK_NEXT_TASK)).fetchone()
+
+                if next_row is None:
+                    return None
+
+                next_id = _int(next_row, "id")
+                claimed = await (
+                    await self._conn.execute(
+                        queries.CLAIM,
+                        {"task_id": next_id, "seconds": execution_seconds},
+                    )
+                ).fetchone()
+
+                if claimed is None:
+                    return None
+
+                scope = Scope(
+                    owner_id=_str(claimed, "owner_id"),
+                    conversation_id=_uuid(claimed, "conversation_id"),
+                    task_id=_int(claimed, "id"),
+                    authorization=Authorization(
+                        workspace_id=_str(claimed, "workspace_id"),
+                        grants=_grants(claimed["grants"]),
+                        policy_version=_str(claimed, "policy_version"),
+                        workspace_version=_str(claimed, "workspace_version"),
+                    ),
+                )
+                source = _channel(_str(claimed, "source"))
+                deadline_at = _dt(claimed, "execution_deadline_at")
+                kind = _task_kind(_str(claimed, "kind"))
+
+                if kind == "turn":
+                    return TurnJob(
+                        scope=scope, source=source, text=_str(claimed, "text"), execution_deadline_at=deadline_at
+                    )
+
+                prop_id = _uuid(claimed, "proposal_id")
+                prop_row = await (
+                    await self._conn.execute(
+                        """
+                        SELECT p.*, c.workspace_id
+                        FROM proposals p
+                        JOIN conversations c ON c.id = p.conversation_id
+                        WHERE p.id = %(id)s
+                        """,
+                        {"id": prop_id},
+                    )
+                ).fetchone()
+
+                if prop_row is None:
+                    msg = "proposal_not_found"
+                    raise ConflictError(msg, f"Proposal {prop_id} missing for effect task {scope.task_id}")
+
+                return EffectJob(
+                    scope=scope,
+                    source=source,
+                    proposal=_proposal_from_row(prop_row),
+                    execution_deadline_at=deadline_at,
+                )
+
+
+async def _append_completed_turn(
+    conn: AsyncConnection[DictRow], scope: Scope, outcome: TaskOutcome, *, user_text: str
+) -> list[Object]:
+    delivery_buttons: list[Object] = []
+    if outcome.transcript is None:
+        msg = "missing_transcript"
+        raise ConflictError(msg, "Completed turn requires a transcript")
+
+    first_msg = outcome.transcript.messages[0].to_json()
+    if first_msg.get("content") != user_text:
+        msg = "transcript_mismatch"
+        raise ConflictError(msg, "Transcript user message differs from task")
+
+    if outcome.proposal_ids:
+        prop_rows = await (
+            await conn.execute(
+                """
+                    SELECT id, tool_name FROM proposals
+                    WHERE id = ANY(%(ids)s)
+                      AND origin_task_id = %(task_id)s
+                      AND conversation_id = %(conversation_id)s
+                      AND owner_id = %(owner_id)s
+                    """,
+                {
+                    "ids": list(outcome.proposal_ids),
+                    "task_id": scope.task_id,
+                    "conversation_id": scope.conversation_id,
+                    "owner_id": scope.owner_id,
+                },
+            )
+        ).fetchall()
+
+        if len(prop_rows) != len(set(outcome.proposal_ids)):
+            msg = "proposal_mismatch"
+            raise ConflictError(msg, "Proposal IDs do not belong to this turn")
+
+        for prow in prop_rows:
+            pid = str(_uuid(prow, "id"))
+            tool = _str(prow, "tool_name")
+            delivery_buttons.append({"text": f"Confirm {tool}", "callback_data": f"confirm:{pid}"})
+
+    entries: list[tuple[Literal["message", "event"], Object]] = [
+        ("message", msg.to_json()) for msg in outcome.transcript.messages
+    ]
+    await _append_history_items(
+        conn,
+        owner_id=scope.owner_id,
+        conversation_id=scope.conversation_id,
+        task_id=scope.task_id,
+        entries=entries,
+    )
+
+    return delivery_buttons
+
+
+async def _reconcile_task_outcome(
+    conn: AsyncConnection[DictRow], task_id: int, proposed: TerminalStatus, cancel_requested: bool
+) -> TerminalStatus:
+    row = await (await conn.execute(queries.UNRESOLVED_EFFECTS, {"task_id": task_id})).fetchone()
+    return reconcile_status(
+        proposed=proposed,
+        cancel_requested=cancel_requested,
+        unresolved_effect=row is not None and _bool(row, "exists"),
+    )
+
+
+async def _append_task_events(
+    conn: AsyncConnection[DictRow],
+    scope: Scope,
+    outcome: TaskOutcome,
+    *,
+    status: TerminalStatus,
+    error_code: str | None,
+) -> None:
+    events: list[tuple[Literal["message", "event"], Object]] = [
+        ("event", {"name": event.name, **event.data}) for event in outcome.events
+    ]
+    if not events and status != "completed":
+        events.append(("event", {"name": f"task_{status}", "error_code": error_code}))
+
+    if events:
+        await _append_history_items(
+            conn,
+            owner_id=scope.owner_id,
+            conversation_id=scope.conversation_id,
+            task_id=scope.task_id,
+            entries=events,
+        )
 
 
 class PostgresStore:
-    def __init__(self, database_url: str, *, database_name: str | None = None) -> None:
+    """PostgreSQL adapter shared by the application, agent and tool ports."""
+
+    def __init__(
+        self,
+        pool: PostgresPool,
+        database_url: str,
+        *,
+        telegram_chat_id: int | None = None,
+    ) -> None:
+        self._pool = pool
         self._database_url = database_url
-        self._database_name = database_name
-        self._pool = AsyncConnectionPool[AsyncConnection[TupleRow]](
-            database_url,
-            kwargs={"autocommit": True, "connect_timeout": _POOL_TIMEOUT},
-            configure=self._configure_connection,
-            min_size=1,
-            max_size=4,
-            timeout=_POOL_TIMEOUT,
-            open=False,
+        self._telegram_chat_id = telegram_chat_id
+
+    # --- ServiceStore ---
+
+    async def create_conversation(self, request: RequestKey, *, title: str, workspace_id: str) -> Conversation:
+        fp = fingerprint({"title": title, "workspace_id": workspace_id})
+
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                created, status, result = await _reserve_or_load_request(
+                    conn, request, operation="create_conversation", payload_fingerprint=fp
+                )
+
+                if not created:
+                    conv_id_val = result.get("conversation_id") if result is not None else None
+                    if status != "completed" or not isinstance(conv_id_val, str):
+                        msg = "request_incomplete"
+                        raise ConflictError(msg, "Conversation creation is not completed")
+
+                    existing = await (
+                        await conn.execute(
+                            "SELECT * FROM conversations WHERE id = %(id)s AND owner_id = %(owner_id)s",
+                            {"id": UUID(conv_id_val), "owner_id": request.owner_id},
+                        )
+                    ).fetchone()
+
+                    if existing is None:
+                        msg = "conversation_not_found"
+                        raise ConflictError(msg, "Recorded conversation no longer exists")
+
+                    return _conversation_from_row(existing)
+
+                conv_id = uuid4()
+                row = await (
+                    await conn.execute(
+                        """
+                        INSERT INTO conversations (id, owner_id, title, workspace_id)
+                        VALUES (%(id)s, %(owner_id)s, %(title)s, %(workspace_id)s)
+                        RETURNING *
+                        """,
+                        {
+                            "id": conv_id,
+                            "owner_id": request.owner_id,
+                            "title": title,
+                            "workspace_id": workspace_id,
+                        },
+                    )
+                ).fetchone()
+
+                if row is None:
+                    msg = "store_unavailable"
+                    raise PersistenceError(msg, "Failed to create conversation")
+
+                await _finish_request(conn, request, status="completed", result={"conversation_id": str(conv_id)})
+
+                return _conversation_from_row(row)
+
+    async def list_conversations(self, owner_id: str) -> tuple[Conversation, ...]:
+        with _translate_store_errors():
+            async with self._pool.connection() as conn:
+                rows = await (
+                    await conn.execute(
+                        """
+                        SELECT * FROM conversations
+                        WHERE owner_id = %(owner_id)s
+                        ORDER BY created_at DESC, id
+                        """,
+                        {"owner_id": owner_id},
+                    )
+                ).fetchall()
+
+                return tuple(_conversation_from_row(row) for row in rows)
+
+    async def submit(
+        self,
+        request: RequestKey,
+        conversation_id: UUID,
+        *,
+        text: str,
+        authorization: Authorization,
+        queue_seconds: float,
+    ) -> int:
+        grants_json: list[Json] = [*sorted(authorization.grants)]
+        fp = fingerprint(
+            {
+                "conversation_id": str(conversation_id),
+                "text": text,
+                "workspace_id": authorization.workspace_id,
+                "grants": grants_json,
+                "policy_version": authorization.policy_version,
+                "workspace_version": authorization.workspace_version,
+            }
         )
 
-    async def open(self) -> None:
-        try:
-            await self._pool.open(wait=True, timeout=_POOL_TIMEOUT)
-        except CancelledError:
-            await shield(self.close())
-            raise
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                created, status, result = await _reserve_or_load_request(
+                    conn, request, operation="submit", payload_fingerprint=fp
+                )
 
-    async def close(self) -> None:
-        await self._pool.close(timeout=_POOL_TIMEOUT)
+                if not created:
+                    task_id_val = result.get("task_id") if result is not None else None
+                    if status != "completed" or isinstance(task_id_val, bool) or not isinstance(task_id_val, int):
+                        msg = "request_incomplete"
+                        raise ConflictError(msg, "Task submission is not completed")
+
+                    return task_id_val
+
+                conv = await (
+                    await conn.execute(
+                        """
+                            SELECT id, workspace_id FROM conversations
+                            WHERE id = %(id)s AND owner_id = %(owner_id)s
+                            FOR NO KEY UPDATE
+                            """,
+                        {"id": conversation_id, "owner_id": request.owner_id},
+                    )
+                ).fetchone()
+                if conv is None:
+                    msg = "conversation_not_found"
+                    raise AssistantError(msg, "Conversation not found")
+                if _str(conv, "workspace_id") != authorization.workspace_id:
+                    msg = "workspace_mismatch"
+                    raise ConflictError(msg, "Conversation belongs to a different workspace")
+
+                row = await (
+                    await conn.execute(
+                        """
+                            INSERT INTO tasks (
+                                conversation_id, owner_id, workspace_id, source, kind, text,
+                                grants, policy_version, workspace_version, queue_expires_at
+                            )
+                            VALUES (
+                                %(conversation_id)s, %(owner_id)s, %(workspace_id)s, %(source)s, 'turn', %(text)s,
+                                %(grants)s, %(policy_version)s, %(workspace_version)s,
+                                clock_timestamp() + %(seconds)s * INTERVAL '1 second'
+                            )
+                            RETURNING id
+                            """,
+                        {
+                            "conversation_id": conversation_id,
+                            "owner_id": request.owner_id,
+                            "workspace_id": authorization.workspace_id,
+                            "source": request.channel,
+                            "text": text,
+                            "grants": sorted(authorization.grants),
+                            "policy_version": authorization.policy_version,
+                            "workspace_version": authorization.workspace_version,
+                            "seconds": queue_seconds,
+                        },
+                    )
+                ).fetchone()
+
+                if row is None:
+                    msg = "store_unavailable"
+                    raise PersistenceError(msg, "Failed to insert task")
+
+                task_id = _int(row, "id")
+                await _finish_request(conn, request, status="completed", result={"task_id": task_id})
+
+                return task_id
+
+    async def task(self, owner_id: str, task_id: int) -> TaskView:
+        with _translate_store_errors():
+            async with self._pool.connection() as raw_conn:
+                async with raw_conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        "SELECT * FROM tasks WHERE id = %(task_id)s AND owner_id = %(owner_id)s",
+                        {"task_id": task_id, "owner_id": owner_id},
+                    )
+                    row = await cur.fetchone()
+
+                if row is None:
+                    msg = "task_not_found"
+                    raise AssistantError(msg, f"Task {task_id} not found")
+
+                return _task_view_from_row(row)
+
+    async def history_page(
+        self, owner_id: str, conversation_id: UUID, *, after_seq: int, limit: int
+    ) -> tuple[HistoryItem, ...]:
+        with _translate_store_errors():
+            async with self._pool.connection() as raw_conn:
+                async with raw_conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        "SELECT id FROM conversations WHERE id = %(id)s AND owner_id = %(owner_id)s",
+                        {"id": conversation_id, "owner_id": owner_id},
+                    )
+                    if await cur.fetchone() is None:
+                        msg = "conversation_not_found"
+                        raise AssistantError(msg, "Conversation not found")
+
+                    await cur.execute(
+                        """
+                        SELECT seq, task_id, kind, data FROM history_items
+                        WHERE conversation_id = %(conversation_id)s AND seq > %(after_seq)s
+                        ORDER BY seq ASC LIMIT %(limit)s
+                        """,
+                        {"conversation_id": conversation_id, "after_seq": after_seq, "limit": limit},
+                    )
+                    rows = await cur.fetchall()
+
+                return tuple(_history_item_from_row(row) for row in rows)
+
+    async def cancel(self, request: RequestKey, task_id: int) -> TaskView:
+        fp = fingerprint({"task_id": task_id})
+
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                created, status, _ = await _reserve_or_load_request(
+                    conn, request, operation="cancel", payload_fingerprint=fp
+                )
+
+                row = await (
+                    await conn.execute(
+                        queries.LOCK_TASK,
+                        {"task_id": task_id, "owner_id": request.owner_id},
+                    )
+                ).fetchone()
+
+                if row is None:
+                    msg = "task_not_found"
+                    raise AssistantError(msg, f"Task {task_id} not found")
+
+                if not created:
+                    if status != "completed":
+                        msg = "request_incomplete"
+                        raise ConflictError(msg, "Cancel request is not completed")
+                    return _task_view_from_row(row)
+
+                current_status = _task_status(_str(row, "status"))
+                if current_status == "queued":
+                    updated = await (
+                        await conn.execute(
+                            queries.CANCEL_QUEUED,
+                            {"task_id": task_id, "owner_id": request.owner_id},
+                        )
+                    ).fetchone()
+
+                    if updated is not None:
+                        await _append_history_items(
+                            conn,
+                            owner_id=request.owner_id,
+                            conversation_id=_uuid(row, "conversation_id"),
+                            task_id=task_id,
+                            entries=[("event", {"name": "task_cancelled", "error_code": "cancelled"})],
+                        )
+
+                        if _channel(_str(row, "source")) == "telegram" and self._telegram_chat_id is not None:
+                            await _enqueue_task_delivery(
+                                conn,
+                                task_id=task_id,
+                                destination=self._telegram_chat_id,
+                                text=f"Task {task_id} was cancelled before execution.",
+                            )
+                elif current_status == "running":
+                    await conn.execute(
+                        queries.REQUEST_CANCEL,
+                        {"task_id": task_id, "owner_id": request.owner_id},
+                    )
+
+                refreshed = await (
+                    await conn.execute(
+                        "SELECT * FROM tasks WHERE id = %(task_id)s AND owner_id = %(owner_id)s",
+                        {"task_id": task_id, "owner_id": request.owner_id},
+                    )
+                ).fetchone()
+
+                if refreshed is None:
+                    msg = "task_not_found"
+                    raise AssistantError(msg, f"Task {task_id} not found")
+
+                view = _task_view_from_row(refreshed)
+                await _finish_request(
+                    conn, request, status="completed", result={"task_id": task_id, "status": view.status}
+                )
+
+                return view
+
+    async def proposal(self, owner_id: str, proposal_id: UUID) -> Proposal:
+        with _translate_store_errors():
+            async with self._pool.connection() as raw_conn:
+                async with raw_conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        """
+                        SELECT p.*, c.workspace_id
+                        FROM proposals p
+                        JOIN conversations c ON c.id = p.conversation_id
+                        WHERE p.id = %(id)s AND p.owner_id = %(owner_id)s
+                        """,
+                        {"id": proposal_id, "owner_id": owner_id},
+                    )
+                    row = await cur.fetchone()
+
+                if row is None:
+                    msg = "proposal_not_found"
+                    raise AssistantError(msg, f"Proposal {proposal_id} not found")
+
+                return _proposal_from_row(row)
+
+    async def confirm(
+        self,
+        request: RequestKey,
+        proposal_id: UUID,
+        *,
+        authorization: Authorization,
+        queue_seconds: float,
+    ) -> int:
+        fp = fingerprint({"proposal_id": str(proposal_id)})
+
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                created, status, result = await _reserve_or_load_request(
+                    conn, request, operation="confirm", payload_fingerprint=fp
+                )
+
+                if not created:
+                    task_id_val = result.get("task_id") if result is not None else None
+                    if status != "completed" or isinstance(task_id_val, bool) or not isinstance(task_id_val, int):
+                        msg = "request_incomplete"
+                        raise ConflictError(msg, "Confirmation request is not completed")
+
+                    return task_id_val
+
+                origin = await (
+                    await conn.execute(
+                        queries.LOCK_PROPOSAL_ORIGIN,
+                        {"proposal_id": proposal_id, "owner_id": request.owner_id},
+                    )
+                ).fetchone()
+
+                if origin is None:
+                    msg = "proposal_not_found"
+                    raise AssistantError(msg, f"Proposal {proposal_id} not found")
+
+                existing_effect = await (
+                    await conn.execute(
+                        "SELECT id FROM tasks WHERE proposal_id = %(proposal_id)s",
+                        {"proposal_id": proposal_id},
+                    )
+                ).fetchone()
+
+                if existing_effect is not None:
+                    existing_id = _int(existing_effect, "id")
+                    await _finish_request(conn, request, status="completed", result={"task_id": existing_id})
+
+                    return existing_id
+
+                if _task_status(_str(origin, "status")) != "completed":
+                    msg = "proposal_not_confirmed"
+                    raise ConflictError(msg, "Origin turn did not complete")
+
+                now_row = await (await conn.execute("SELECT clock_timestamp() AS now_ts")).fetchone()
+                if now_row is None or _dt(origin, "expires_at") <= _dt(now_row, "now_ts"):
+                    msg = "proposal_expired"
+                    raise ConflictError(msg, "Proposal has expired")
+
+                if (
+                    _str(origin, "workspace_id") != authorization.workspace_id
+                    or _str(origin, "proposal_policy_version") != authorization.policy_version
+                    or _str(origin, "proposal_workspace_version") != authorization.workspace_version
+                ):
+                    msg = "authorization_changed"
+                    raise ConflictError(msg, "Proposal authorization is no longer current")
+
+                proposal_grants = _grants(origin["proposal_grants"])
+                if not proposal_grants.issubset(authorization.grants):
+                    msg = "authorization_changed"
+                    raise ConflictError(msg, "Required grants are no longer permitted")
+
+                conv_id = _uuid(origin, "conversation_id")
+                effect_row = await (
+                    await conn.execute(
+                        """
+                            INSERT INTO tasks (
+                                conversation_id, owner_id, workspace_id, source, kind, proposal_id,
+                                grants, policy_version, workspace_version, queue_expires_at
+                            )
+                            VALUES (
+                                %(conversation_id)s, %(owner_id)s, %(workspace_id)s, %(source)s, 'effect',
+                                %(proposal_id)s, %(grants)s, %(policy_version)s, %(workspace_version)s,
+                                clock_timestamp() + %(seconds)s * INTERVAL '1 second'
+                            )
+                            RETURNING id
+                            """,
+                        {
+                            "conversation_id": conv_id,
+                            "owner_id": request.owner_id,
+                            "workspace_id": authorization.workspace_id,
+                            "source": request.channel,
+                            "proposal_id": proposal_id,
+                            "grants": sorted(proposal_grants),
+                            "policy_version": authorization.policy_version,
+                            "workspace_version": authorization.workspace_version,
+                            "seconds": queue_seconds,
+                        },
+                    )
+                ).fetchone()
+
+                if effect_row is None:
+                    msg = "store_unavailable"
+                    raise PersistenceError(msg, "Failed to create effect task")
+
+                effect_task_id = _int(effect_row, "id")
+                await _append_history_items(
+                    conn,
+                    owner_id=request.owner_id,
+                    conversation_id=conv_id,
+                    task_id=effect_task_id,
+                    entries=[
+                        (
+                            "event",
+                            {
+                                "name": "confirmed",
+                                "proposal_id": str(proposal_id),
+                                "tool_name": _str(origin, "tool_name"),
+                            },
+                        ),
+                    ],
+                )
+
+                await _finish_request(conn, request, status="completed", result={"task_id": effect_task_id})
+
+                return effect_task_id
+
+    # --- MemoryStore ---
+
+    async def reserve_remember(
+        self,
+        request: RequestKey,
+        source: MessageRef,
+        visibility: Visibility,
+        *,
+        embedding_space: str,
+    ) -> str | MemoryRecord:
+        fp = fingerprint(
+            {
+                "conversation_id": str(source.conversation_id),
+                "seq": source.seq,
+                "visibility": visibility,
+                "embedding_space": embedding_space,
+            }
+        )
+
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                created, status, result = await _reserve_or_load_request(
+                    conn, request, operation="remember", payload_fingerprint=fp
+                )
+
+                if not created:
+                    if status == "reserved":
+                        msg = "remember_in_progress"
+                        raise ConflictError(msg, "Remember request is already in progress")
+                    if status == "uncertain":
+                        msg = "remember_uncertain"
+                        raise ConflictError(msg, "Previous remember request had uncertain outcome")
+                    if result is None:
+                        msg = "request_incomplete"
+                        raise ConflictError(msg, "Missing recorded remember result")
+
+                    mem_id_val = result.get("memory_id")
+                    if isinstance(mem_id_val, str):
+                        return await self._load_memory(conn, UUID(mem_id_val))
+
+                    code = result.get("code")
+                    raise AssistantError(
+                        code if isinstance(code, str) else "remember_failed",
+                        "Recorded remember request failed",
+                    )
+
+                item = await (
+                    await conn.execute(
+                        """
+                            SELECT h.data->>'content' AS content, h.rememberable
+                            FROM history_items h
+                            JOIN conversations c ON c.id = h.conversation_id
+                            WHERE h.conversation_id = %(conversation_id)s
+                              AND h.seq = %(seq)s
+                              AND c.owner_id = %(owner_id)s
+                            """,
+                        {
+                            "conversation_id": source.conversation_id,
+                            "seq": source.seq,
+                            "owner_id": request.owner_id,
+                        },
+                    )
+                ).fetchone()
+
+                if item is None or not _bool(item, "rememberable"):
+                    msg = "message_not_rememberable"
+                    raise AssistantError(msg, "Referenced history item cannot be remembered")
+
+                existing = await (
+                    await conn.execute(
+                        """
+                            SELECT * FROM memories
+                            WHERE source_conversation_id = %(conversation_id)s
+                              AND source_seq = %(seq)s
+                              AND visibility = %(visibility)s
+                              AND embedding_model = %(space)s
+                            """,
+                        {
+                            "conversation_id": source.conversation_id,
+                            "seq": source.seq,
+                            "visibility": visibility,
+                            "space": embedding_space,
+                        },
+                    )
+                ).fetchone()
+
+                if existing is not None:
+                    record = self._memory_from_row(existing)
+                    await _finish_request(conn, request, status="completed", result={"memory_id": str(record.id)})
+
+                    return record
+
+                return _str(item, "content")
+
+    async def finish_remember(
+        self,
+        request: RequestKey,
+        source: MessageRef,
+        visibility: Visibility,
+        *,
+        content: str,
+        embedding: Embedding,
+    ) -> MemoryRecord:
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                mem_id = uuid4()
+                vec = Vector(list(embedding.values))
+
+                row = await (
+                    await conn.execute(
+                        """
+                            INSERT INTO memories (
+                                id, source_conversation_id, source_seq, visibility,
+                                content, embedding_model, embedding_dim, embedding
+                            )
+                            VALUES (
+                                %(id)s, %(conversation_id)s, %(seq)s, %(visibility)s,
+                                %(content)s, %(space)s, %(dim)s, %(embedding)s
+                            )
+                            ON CONFLICT ON CONSTRAINT memories_dedup_key DO NOTHING
+                            RETURNING *
+                            """,
+                        {
+                            "id": mem_id,
+                            "conversation_id": source.conversation_id,
+                            "seq": source.seq,
+                            "visibility": visibility,
+                            "content": content,
+                            "space": embedding.space,
+                            "dim": len(embedding.values),
+                            "embedding": vec,
+                        },
+                    )
+                ).fetchone()
+
+                if row is None:
+                    row = await (
+                        await conn.execute(
+                            """
+                                SELECT * FROM memories
+                                WHERE source_conversation_id = %(conversation_id)s
+                                  AND source_seq = %(seq)s
+                                  AND visibility = %(visibility)s
+                                  AND embedding_model = %(space)s
+                                  AND embedding_dim = %(dim)s
+                                """,
+                            {
+                                "conversation_id": source.conversation_id,
+                                "seq": source.seq,
+                                "visibility": visibility,
+                                "space": embedding.space,
+                                "dim": len(embedding.values),
+                            },
+                        )
+                    ).fetchone()
+
+                if row is None:
+                    msg = "store_unavailable"
+                    raise PersistenceError(msg, "Failed to save memory record")
+
+                record = self._memory_from_row(row)
+                await _finish_request(conn, request, status="completed", result={"memory_id": str(record.id)})
+
+                return record
+
+    async def fail_remember(self, request: RequestKey, *, code: str, uncertain: bool) -> None:
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                await _finish_request(
+                    conn,
+                    request,
+                    status="uncertain" if uncertain else "completed",
+                    result={"code": code},
+                )
+
+    # --- WorkerStore ---
 
     @asynccontextmanager
-    async def _connection(self) -> AsyncIterator[AsyncConnection[TupleRow]]:
-        # Include transaction finalization in the client-side budget. PostgreSQL separately
-        # enforces a timeout for each statement, including time spent waiting for locks.
+    async def worker_guard(self) -> AsyncGenerator[WorkerQueue]:
         try:
-            async with timeout(_POOL_TIMEOUT + _SQL_TIMEOUT), self._pool.connection() as conn:
-                yield conn
-        except PoolTimeout:
-            raise StoreUnavailableError("pool_acquisition_timeout", retryable=True) from None
-        except QueryCanceled:
-            raise StoreUnavailableError("sql_execution_timeout", retryable=True) from None
-        except TimeoutError:
-            raise StoreUnavailableError("database_operation_timeout", retryable=True) from None
-        except Error as exc:
-            raise StoreUnavailableError("database_error", retryable=isinstance(exc, OperationalError)) from None
+            conn = await AsyncConnection[DictRow].connect(
+                self._database_url,
+                autocommit=True,
+                connect_timeout=5,
+                row_factory=dict_row,
+            )
+        except (errors.OperationalError, TimeoutError) as exc:
+            raise _map_pg_error(exc) from exc
 
-    async def _configure_session(self, conn: AsyncConnection[TupleRow]) -> None:
-        await conn.set_isolation_level(IsolationLevel.READ_COMMITTED)
-        await conn.execute("SELECT set_config('statement_timeout', %s, false)", (f"{_SQL_TIMEOUT}s",))
-        if self._database_name is not None:
-            cursor = await conn.execute("SELECT current_database()")
-            row = await cursor.fetchone()
-            if row != (self._database_name,):
-                raise StoreConflictError("Connected database does not match the configured database name")
-
-    async def _configure_connection(self, conn: AsyncConnection[TupleRow]) -> None:
-        async with timeout(_SQL_TIMEOUT):
-            await self._configure_session(conn)
+        try:
+            await conn.execute("SET statement_timeout = '5s'")
+            await conn.execute("SET lock_timeout = '3s'")
             await register_vector_async(conn)
 
-    @asynccontextmanager
-    async def worker_guard(self, timeout_seconds: float) -> AsyncIterator[WorkerQueue]:
-        try:
-            async with timeout(timeout_seconds):
-                conn = await AsyncConnection.connect(self._database_url, autocommit=True)
-        except Error, TimeoutError:
-            raise WorkerGuardError("Could not open the worker ownership session") from None
-
-        probe: Task[bool] | None = None
-
-        async def verify(query: str, message: str) -> None:
-            nonlocal probe
-
-            if probe is not None:
-                raise WorkerGuardError("Worker ownership could not be verified")
-
-            probe = create_task(_check_worker_lock(conn, query))
-            done, _ = await wait({probe}, timeout=timeout_seconds)
-            if not done:
-                # Keep the session open until the caller has stopped its execution.
-                raise WorkerGuardError("Timed out verifying worker ownership")
-
-            try:
-                held = probe.result()
-            except Error:
-                raise WorkerGuardError("Could not verify worker ownership") from None
-
-            if not held:
-                raise WorkerGuardError(message)
-
-            probe = None
-
-        async def check() -> None:
-            await verify(
-                """
-                SELECT EXISTS (
-                    SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()
-                      AND classid = %s::oid AND objid = %s::oid AND objsubid = 2 AND granted AND mode = 'ExclusiveLock'
+            row = await (
+                await conn.execute(
+                    "SELECT pg_try_advisory_lock(%(class_id)s, %(obj_id)s) AS acquired",
+                    {"class_id": ADVISORY_LOCK_CLASS_ID, "obj_id": ADVISORY_LOCK_OBJ_ID},
                 )
-                """,
-                "The worker no longer owns the daemon lock",
-            )
+            ).fetchone()
 
-        try:
-            try:
-                async with timeout(timeout_seconds):
-                    await self._configure_session(conn)
-            except Error, TimeoutError, StoreConflictError:
-                raise WorkerGuardError("Could not configure the worker ownership session") from None
+            if row is None or not _bool(row, "acquired"):
+                msg = "worker_running"
+                raise ConflictError(msg, "Another worker holds the PostgreSQL advisory lock")
 
-            await verify("SELECT pg_try_advisory_lock(%s, %s)", "Another worker already owns the daemon lock")
-            # Recovery and claims use the owning session so a lost session cannot commit either operation.
-            yield WorkerQueue(check, partial(_recover_interrupted, conn), partial(_claim_next, conn))
+            yield _PostgresWorkerQueue(conn, telegram_chat_id=self._telegram_chat_id)
         finally:
             await conn.close()
-            if probe is not None:
-                probe.cancel()
-                await gather(probe, return_exceptions=True)
 
-    async def create_conversation(
-        self, actor: Actor, *, title: str, workspace_id: str, target_os: TargetOS
-    ) -> Conversation:
-        async with self._connection() as conn, conn.cursor(row_factory=class_row(Conversation)) as cursor:
-            await cursor.execute(
-                SQL("""
-                    INSERT INTO conversations (id, owner_id, title, workspace_id, target_os)
-                    VALUES (%s, %s, %s, %s, %s)
-                    RETURNING {}
-                """).format(_CONVERSATION_COLUMNS),
-                (uuid4(), actor.owner_id, title, workspace_id, target_os),
-            )
-            conversation = await cursor.fetchone()
-            assert conversation is not None
-            return conversation
+    async def cancel_requested(self, scope: Scope) -> bool:
+        with _translate_store_errors():
+            async with self._pool.connection() as raw_conn:
+                async with raw_conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        "SELECT cancel_requested FROM tasks WHERE id = %(task_id)s AND owner_id = %(owner_id)s",
+                        {"task_id": scope.task_id, "owner_id": scope.owner_id},
+                    )
+                    row = await cur.fetchone()
 
-    async def list_conversations(self, actor: Actor) -> tuple[Conversation, ...]:
-        async with self._connection() as conn, conn.cursor(row_factory=class_row(Conversation)) as cursor:
-            await cursor.execute(
-                SQL("SELECT {} FROM conversations WHERE owner_id = %s ORDER BY created_at DESC, id DESC").format(
-                    _CONVERSATION_COLUMNS
-                ),
-                (actor.owner_id,),
-            )
-            return tuple(await cursor.fetchall())
+                return row is not None and _bool(row, "cancel_requested")
 
-    async def get_conversation(self, actor: Actor, conversation_id: str) -> Conversation | None:
-        async with self._connection() as conn:
-            return await _get_conversation(conn, actor, _uuid(conversation_id))
+    async def finish(self, scope: Scope, outcome: TaskOutcome) -> TerminalStatus:
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                task_row = await (
+                    await conn.execute(
+                        queries.LOCK_TASK,
+                        {"task_id": scope.task_id, "owner_id": scope.owner_id},
+                    )
+                ).fetchone()
 
-    async def enqueue(
-        self, actor: Actor, request: SubmitRequest, *, expected_binding: tuple[str, TargetOS] | None = None
-    ) -> TaskRef:
-        conversation_id = _uuid(request.conversation_id)
-        if request.deadline_at.utcoffset() is None:
-            raise ValueError("The task deadline must be timezone-aware")
+                if task_row is None:
+                    msg = "task_not_found"
+                    raise AssistantError(msg, f"Task {scope.task_id} not found")
+                if (
+                    _uuid(task_row, "conversation_id") != scope.conversation_id
+                    or _str(task_row, "workspace_id") != scope.authorization.workspace_id
+                ):
+                    msg = "scope_mismatch"
+                    raise ConflictError(msg, "Task scope does not match stored task")
 
-        async with self._connection() as conn, conn.transaction():
-            conversation = await _get_conversation(conn, actor, conversation_id, lock=expected_binding is not None)
-            if conversation is None:
-                raise StoreNotFoundError("Conversation not found")
+                current_status = _task_status(_str(task_row, "status"))
+                if current_status != "running":
+                    if current_status == outcome.status:
+                        return current_status
+                    raise ConflictError(
+                        code="task_already_finished",
+                        message=f"Task {scope.task_id} is already {current_status}",
+                    )
 
-            if expected_binding is not None and (conversation.workspace_id, conversation.target_os) != expected_binding:
-                raise StoreConflictError("Conversation workspace binding changed")
+                row_cancel_requested = _bool(task_row, "cancel_requested")
+                final_status = await _reconcile_task_outcome(conn, scope.task_id, outcome.status, row_cancel_requested)
 
-            args = (
-                conversation_id,
-                actor.owner_id,
-                request.source,
-                request.delivery_key,
-                PgJson(request.text),
-                conversation.workspace_id,
-                conversation.target_os,
-                sorted(request.grants),
-                request.deadline_at,
-            )
-            cursor = await conn.execute(
-                """
-                INSERT INTO tasks (
-                    conversation_id, owner_id, source, delivery_key, text, workspace_id, target_os, grants, deadline_at
+                kind = _task_kind(_str(task_row, "kind"))
+                source = _channel(_str(task_row, "source"))
+                final_text: str | None = None
+                error_code: str | None = outcome.error_code
+                delivery_buttons: list[Object] = []
+
+                if final_status == "completed":
+                    final_text = outcome.final_text
+                    error_code = None
+                else:
+                    fallback = {"uncertain": "effect_uncertain", "failed": "task_failed", "cancelled": "cancelled"}
+                    error_code = error_code if error_code not in {None, ""} else fallback[final_status]
+
+                if final_status == "completed" and kind == "turn":
+                    delivery_buttons = await _append_completed_turn(
+                        conn, scope, outcome, user_text=_str(task_row, "text")
+                    )
+                else:
+                    await _append_task_events(conn, scope, outcome, status=final_status, error_code=error_code)
+
+                updated = await (
+                    await conn.execute(
+                        queries.FINISH_TASK,
+                        {
+                            "task_id": scope.task_id,
+                            "status": final_status,
+                            "final_text": final_text,
+                            "error_code": error_code,
+                            "cancel_requested": row_cancel_requested,
+                        },
+                    )
+                ).fetchone()
+
+                if updated is None:
+                    msg = "task_already_finished"
+                    raise ConflictError(msg, f"Task {scope.task_id} could not be finished")
+
+                if source == "telegram" and self._telegram_chat_id is not None:
+                    delivery_text = (
+                        final_text
+                        if final_text is not None
+                        else f"Task {scope.task_id} finished with status {final_status} ({error_code})."
+                    )
+                    await _enqueue_task_delivery(
+                        conn,
+                        task_id=scope.task_id,
+                        destination=self._telegram_chat_id,
+                        text=delivery_text,
+                        buttons=delivery_buttons,
+                    )
+
+                return final_status
+
+    # --- ContextStore ---
+
+    async def history(self, owner_id: str, conversation_id: UUID) -> HistorySnapshot:
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+
+                conv = await (
+                    await conn.execute(
+                        "SELECT last_seq FROM conversations WHERE id = %(id)s AND owner_id = %(owner_id)s",
+                        {"id": conversation_id, "owner_id": owner_id},
+                    )
+                ).fetchone()
+
+                if conv is None:
+                    msg = "conversation_not_found"
+                    raise AssistantError(msg, "Conversation not found")
+
+                sum_row = await (
+                    await conn.execute(
+                        "SELECT through_seq, text FROM summaries WHERE conversation_id = %(id)s",
+                        {"id": conversation_id},
+                    )
+                ).fetchone()
+                summary = (
+                    Summary(through_seq=_int(sum_row, "through_seq"), text=_str(sum_row, "text"))
+                    if sum_row is not None
+                    else None
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (owner_id, source, delivery_key) DO NOTHING
-                RETURNING id::text
-                """,
-                args,
-            )
-            inserted = await cursor.fetchone()
-            if inserted is not None:
-                return TaskRef(inserted[0], actor.owner_id)
 
-            # The next statement gets a fresh snapshot after a concurrent insert commits.
-            async with conn.cursor(row_factory=class_row(_TaskInput)) as previous_cursor:
-                await previous_cursor.execute(
-                    """
-                    SELECT id::text, conversation_id, text, grants FROM tasks
-                    WHERE owner_id = %s AND source = %s AND delivery_key = %s
-                    """,
-                    (actor.owner_id, request.source, request.delivery_key),
+                item_rows = await (
+                    await conn.execute(
+                        """
+                            SELECT seq, task_id, kind, data FROM history_items
+                            WHERE conversation_id = %(id)s
+                            ORDER BY seq ASC
+                            """,
+                        {"id": conversation_id},
+                    )
+                ).fetchall()
+
+                return HistorySnapshot(
+                    last_seq=_int(conv, "last_seq"),
+                    summary=summary,
+                    items=tuple(_history_item_from_row(row) for row in item_rows),
                 )
-                previous = await previous_cursor.fetchone()
 
-            # The deadline is set by the first submission, even when a retry supplies a new deadline.
-            if (
-                previous is None
-                or previous.conversation_id != conversation_id
-                or previous.text != request.text
-                or frozenset(previous.grants) != request.grants
-            ):
-                raise StoreConflictError("Delivery key already used for different input")
-
-            return TaskRef(previous.id, actor.owner_id)
-
-    async def get_task(self, actor: Actor, task_id: str) -> TaskView | None:
-        async with self._connection() as conn:
-            return await _get_task(conn, TaskRef(task_id, actor.owner_id))
-
-    async def claim_next(self) -> Job | None:
-        async with self._connection() as conn:
-            return await _claim_next(conn)
-
-    async def list_history(
-        self, actor: Actor, conversation_id: str, after_seq: int = 0
-    ) -> tuple[ConversationItem, ...] | None:
-        parsed_id = _uuid(conversation_id)
-        async with self._connection() as conn, conn.transaction():
-            authorized = await conn.execute(
-                "SELECT 1 FROM conversations WHERE id = %s AND owner_id = %s FOR KEY SHARE",
-                (parsed_id, actor.owner_id),
-            )
-            if await authorized.fetchone() is None:
-                return None
-
-            return await _read_history(conn, parsed_id, after_seq)
-
-    async def history(self, actor: Actor, conversation_id: str) -> HistorySnapshot:
-        parsed_id = _uuid(conversation_id)
-        async with self._connection() as conn, conn.transaction():
-            await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            conversation = await _get_conversation(conn, actor, parsed_id)
-            if conversation is None:
-                raise StoreNotFoundError("Conversation not found")
-
-            summary = await _get_summary(conn, parsed_id)
-            boundary = summary.through_seq if summary is not None else 0
-            return HistorySnapshot(summary, conversation.last_seq, await _read_history(conn, parsed_id, boundary))
-
-    async def save_summary_if_current(
+    async def save_summary(
         self,
-        actor: Actor,
-        conversation_id: str,
+        owner_id: str,
+        conversation_id: UUID,
         summary: Summary,
         *,
         expected_history_seq: int,
         expected_summary_seq: int,
     ) -> bool:
-        parsed_id = _uuid(conversation_id)
-        async with self._connection() as conn, conn.transaction():
-            cursor = await conn.execute(
-                "SELECT last_seq FROM conversations WHERE id = %s AND owner_id = %s FOR NO KEY UPDATE",
-                (parsed_id, actor.owner_id),
-            )
-            row = await cursor.fetchone()
-            if row is None:
-                raise StoreNotFoundError("Conversation not found")
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                conv = await (
+                    await conn.execute(
+                        queries.LOCK_SUMMARY_SNAPSHOT,
+                        {"conversation_id": conversation_id, "owner_id": owner_id},
+                    )
+                ).fetchone()
 
-            last_seq: int = row[0]
-            current = await _get_summary(conn, parsed_id)
-            current_seq = current.through_seq if current is not None else 0
-            if last_seq != expected_history_seq or current_seq != expected_summary_seq:
-                return False
+                if conv is None or _int(conv, "last_seq") != expected_history_seq:
+                    return False
 
-            if not current_seq < summary.through_seq <= last_seq:
-                raise ValueError("The summary must advance through existing history")
+                existing = await (
+                    await conn.execute(
+                        "SELECT through_seq FROM summaries WHERE conversation_id = %(id)s FOR UPDATE",
+                        {"id": conversation_id},
+                    )
+                ).fetchone()
+                current_through = _int(existing, "through_seq") if existing is not None else 0
+                if current_through != expected_summary_seq or summary.through_seq <= current_through:
+                    return False
 
-            boundary = await conn.execute(
-                """
-                SELECT 1 FROM history_items AS boundary
-                WHERE boundary.conversation_id = %s AND boundary.seq = %s
-                  AND (boundary.kind = 'event' OR NOT EXISTS (
-                    SELECT 1 FROM history_items AS later
-                    WHERE later.conversation_id = boundary.conversation_id AND later.task_id = boundary.task_id
-                      AND later.seq > boundary.seq AND later.kind = 'message'
-                  ))
-                """,
-                (parsed_id, summary.through_seq),
-            )
-            if await boundary.fetchone() is None:
-                raise ValueError("The summary boundary must exist and cannot split a turn")
+                updated = await (
+                    await conn.execute(
+                        queries.SAVE_SUMMARY,
+                        {
+                            "conversation_id": conversation_id,
+                            "through_seq": summary.through_seq,
+                            "text": summary.text,
+                            "expected_summary_seq": expected_summary_seq,
+                        },
+                    )
+                ).fetchone()
 
-            await conn.execute(
-                """
-                INSERT INTO summaries (conversation_id, through_seq, text) VALUES (%s, %s, %s)
-                ON CONFLICT (conversation_id) DO UPDATE
-                SET through_seq = EXCLUDED.through_seq, text = EXCLUDED.text, updated_at = clock_timestamp()
-                """,
-                (parsed_id, summary.through_seq, summary.text),
-            )
-            return True
+                return updated is not None
 
-    async def get_message(self, actor: Actor, source: MessageRef) -> MessageRecord | None:
-        async with self._connection() as conn, conn.cursor(row_factory=class_row(MessageRecord)) as cursor:
-            await cursor.execute(
-                """
-                SELECT h.seq, h.task_id::text, h.data, h.created_at
-                FROM history_items AS h JOIN conversations AS c ON c.id = h.conversation_id
-                WHERE c.id = %s AND c.owner_id = %s AND h.seq = %s AND h.kind = 'message'
-                """,
-                (_uuid(source.conversation), actor.owner_id, source.seq),
-            )
-            return await cursor.fetchone()
+    async def search_memories(self, scope: Scope, embedding: Embedding, *, limit: int) -> tuple[MemoryHit, ...]:
+        with _translate_store_errors():
+            async with self._pool.connection() as raw_conn:
+                async with raw_conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        queries.SEARCH_MEMORIES,
+                        {
+                            "embedding": Vector(list(embedding.values)),
+                            "owner_id": scope.owner_id,
+                            "conversation_id": scope.conversation_id,
+                            "space": embedding.space,
+                            "dimension": len(embedding.values),
+                            "limit": limit,
+                        },
+                    )
+                    rows = await cur.fetchall()
 
-    async def insert_memory(
-        self,
-        actor: Actor,
-        source: MessageRef,
-        *,
-        visibility: MemoryVisibility,
-        content: str,
-        embedding: Embedding,
-    ) -> MemoryRecord:
-        vector = _as_vector(embedding)
-        async with self._connection() as conn:
-            cursor = await conn.execute(
-                """
-                INSERT INTO memories (
-                    id, source_conversation_id, source_seq, visibility, content, embedding_model, embedding_dim, embedding
+                return tuple(
+                    MemoryHit(id=_uuid(row, "id"), content=_str(row, "content"), distance=_float(row, "distance"))
+                    for row in rows
                 )
-                SELECT %s, h.conversation_id, h.seq, %s, %s, %s, %s, %b
-                FROM history_items AS h JOIN conversations AS c ON c.id = h.conversation_id
-                WHERE c.id = %s AND c.owner_id = %s AND h.seq = %s AND h.kind = 'message'
-                RETURNING id::text, source_conversation_id::text
-                """,
-                (
-                    uuid4(),
-                    visibility,
-                    content,
-                    embedding.model,
-                    vector.dimensions(),
-                    vector,
-                    _uuid(source.conversation),
-                    actor.owner_id,
-                    source.seq,
-                ),
-            )
-            row = await cursor.fetchone()
-            if row is None:
-                raise StoreNotFoundError("Source message not found")
 
-            return MemoryRecord(
-                row[0],
-                actor.owner_id,
-                MessageRef(row[1], source.seq),
-                visibility,
-                content,
-                Embedding(embedding.model, tuple(vector.to_list())),
-            )
-
-    async def search_memories(
-        self, actor: Actor, conversation_id: str, embedding: Embedding, *, limit: int
-    ) -> tuple[MemoryHit, ...]:
-        if not 1 <= limit <= 100:
-            raise ValueError("The memory search limit must be between 1 and 100")
-
-        vector = _as_vector(embedding)
-        parsed_id = _uuid(conversation_id)
-        async with self._connection() as conn, conn.transaction():
-            authorized = await conn.execute(
-                "SELECT 1 FROM conversations WHERE id = %s AND owner_id = %s FOR KEY SHARE",
-                (parsed_id, actor.owner_id),
-            )
-            if await authorized.fetchone() is None:
-                raise StoreNotFoundError("Conversation not found")
-
-            # Normalize at comparison time to keep cosine's float32 accumulation in range.
-            cursor = await conn.execute(
-                """
-                WITH candidates AS MATERIALIZED (
-                    SELECT m.id, m.content, m.source_conversation_id, m.source_seq, m.embedding
-                    FROM memories AS m JOIN conversations AS c ON c.id = m.source_conversation_id
-                    WHERE c.owner_id = %s AND (c.id = %s OR m.visibility = 'owner')
-                      AND m.embedding_model = %s AND m.embedding_dim = %s
-                )
-                SELECT id::text, content, l2_normalize(embedding) <=> l2_normalize(%b) AS distance,
-                       source_conversation_id::text, source_seq
-                FROM candidates ORDER BY distance, candidates.id LIMIT %s
-                """,
-                (actor.owner_id, parsed_id, embedding.model, vector.dimensions(), vector, limit),
-            )
-            return tuple(
-                MemoryHit(memory_id, content, distance, MessageRef(conversation, seq))
-                for memory_id, content, distance, conversation, seq in await cursor.fetchall()
-            )
+    # --- ProposalStore ---
 
     async def create_proposal(
         self,
         scope: Scope,
         *,
         tool_name: str,
-        arguments_json: str,
-        preview: Json,
-        policy_version: str,
-        workspace_version: str,
+        arguments: Object,
+        preview: Object,
         expires_at: datetime,
     ) -> Proposal:
-        if expires_at.utcoffset() is None:
-            raise ValueError("The proposal expiry must be timezone-aware")
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                task_row = await (
+                    await conn.execute(
+                        queries.LOCK_TASK,
+                        {"task_id": scope.task_id, "owner_id": scope.owner_id},
+                    )
+                ).fetchone()
 
-        proposal_id = uuid4()
-        preview_json = dumps(preview, allow_nan=False)
-        async with self._connection() as conn, conn.transaction():
-            task = await _lock_running_scope(conn, scope)
-            if task.cancel_requested:
-                raise StoreConflictError("The task has a pending cancellation")
+                if (
+                    task_row is None
+                    or _task_status(_str(task_row, "status")) != "running"
+                    or _task_kind(_str(task_row, "kind")) != "turn"
+                    or _bool(task_row, "cancel_requested")
+                ):
+                    msg = "task_not_running"
+                    raise ConflictError(msg, "Cannot create proposal for non-running or cancelled turn")
 
-            cursor = await conn.execute(
-                """
-                INSERT INTO proposals (
-                    id, origin_task_id, tool_name, arguments_json, preview, policy_version, workspace_version,
-                    grants, expires_at
+                prop_id = uuid4()
+                row = await (
+                    await conn.execute(
+                        """
+                            INSERT INTO proposals (
+                                id, origin_task_id, conversation_id, owner_id, tool_name,
+                                arguments, preview, grants, policy_version, workspace_version, expires_at
+                            )
+                            VALUES (
+                                %(id)s, %(origin_task_id)s, %(conversation_id)s, %(owner_id)s, %(tool_name)s,
+                                %(arguments)s, %(preview)s, %(grants)s, %(policy_version)s,
+                                %(workspace_version)s, %(expires_at)s
+                            )
+                            RETURNING *, %(workspace_id)s AS workspace_id
+                            """,
+                        {
+                            "id": prop_id,
+                            "origin_task_id": scope.task_id,
+                            "conversation_id": scope.conversation_id,
+                            "owner_id": scope.owner_id,
+                            "tool_name": tool_name,
+                            "arguments": Jsonb(arguments),
+                            "preview": Jsonb(preview),
+                            "grants": sorted(scope.authorization.grants),
+                            "policy_version": scope.authorization.policy_version,
+                            "workspace_version": scope.authorization.workspace_version,
+                            "expires_at": expires_at,
+                            "workspace_id": scope.authorization.workspace_id,
+                        },
+                    )
+                ).fetchone()
+
+                if row is None:
+                    msg = "store_unavailable"
+                    raise PersistenceError(msg, "Failed to create proposal")
+
+                return _proposal_from_row(row)
+
+    # --- EffectJournal ---
+
+    async def record_intent(self, scope: Scope, *, tool_name: str, invocation_key: str) -> EffectIntent:
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                task_row = await (
+                    await conn.execute(
+                        queries.LOCK_TASK,
+                        {"task_id": scope.task_id, "owner_id": scope.owner_id},
+                    )
+                ).fetchone()
+
+                if (
+                    task_row is None
+                    or _task_status(_str(task_row, "status")) != "running"
+                    or _bool(task_row, "cancel_requested")
+                ):
+                    msg = "task_not_running"
+                    raise ConflictError(msg, "Cannot record effect intent for non-running task")
+
+                effect_id = uuid4()
+                inserted = await (
+                    await conn.execute(
+                        queries.RECORD_INTENT,
+                        {
+                            "id": effect_id,
+                            "task_id": scope.task_id,
+                            "invocation_key": invocation_key,
+                            "tool_name": tool_name,
+                        },
+                    )
+                ).fetchone()
+
+                if inserted is not None:
+                    return EffectIntent(id=effect_id, created=True, status="pending", result=None)
+
+                existing = await (
+                    await conn.execute(
+                        """
+                            SELECT id, tool_name, status, result FROM effects
+                            WHERE task_id = %(task_id)s AND invocation_key = %(invocation_key)s
+                            """,
+                        {"task_id": scope.task_id, "invocation_key": invocation_key},
+                    )
+                ).fetchone()
+
+                if existing is None:
+                    msg = "store_unavailable"
+                    raise PersistenceError(msg, "Existing effect intent disappeared")
+                if _str(existing, "tool_name") != tool_name:
+                    msg = "effect_conflict"
+                    raise ConflictError(msg, "Existing intent has a different tool name")
+
+                raw_res = existing["result"]
+                return EffectIntent(
+                    id=_uuid(existing, "id"),
+                    created=False,
+                    status=_effect_status(_str(existing, "status")),
+                    result=object_value(raw_res) if raw_res is not None else None,
                 )
-                VALUES (%s, %s, %s, %s, %s::json, %s, %s, %s, %s)
-                RETURNING created_at
-                """,
-                (
-                    proposal_id,
-                    int(task.id),
-                    tool_name,
-                    arguments_json,
-                    preview_json,
-                    policy_version,
-                    workspace_version,
-                    sorted(scope.grants),
-                    expires_at,
-                ),
-            )
-            row = await cursor.fetchone()
-            assert row is not None
-            return Proposal(
-                str(proposal_id),
-                scope,
-                tool_name,
-                arguments_json,
-                preview,
-                EffectAuthorization(policy_version, workspace_version, scope.grants),
-                expires_at,
-                row[0],
-            )
 
-    async def get_proposal(self, actor: Actor, proposal_id: str) -> Proposal | None:
-        async with self._connection() as conn:
-            cursor = await conn.execute(
-                """
-                SELECT p.id::text, t.conversation_id::text, t.id::text, t.workspace_id, t.target_os,
-                       p.grants, p.tool_name, p.arguments_json, p.preview, p.policy_version, p.workspace_version,
-                       p.expires_at, p.created_at
-                FROM proposals AS p JOIN tasks AS t ON t.id = p.origin_task_id
-                WHERE p.id = %s AND t.owner_id = %s
-                """,
-                (_uuid(proposal_id), actor.owner_id),
-            )
-            row = await cursor.fetchone()
-            if row is None:
-                return None
+    async def record_outcome(self, effect_id: UUID, status: KnownEffectStatus, result: Object) -> None:
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                updated = await (
+                    await conn.execute(
+                        queries.RECORD_OUTCOME,
+                        {"effect_id": effect_id, "status": status, "result": Jsonb(result)},
+                    )
+                ).fetchone()
 
-            grants = frozenset(row[5])
-            return Proposal(
-                row[0],
-                Scope(actor.owner_id, row[1], row[2], row[3], row[4], grants),
-                row[6],
-                row[7],
-                row[8],
-                EffectAuthorization(row[9], row[10], grants),
-                row[11],
-                row[12],
-            )
+                if updated is not None:
+                    return
 
-    async def confirm_and_enqueue(
-        self,
-        actor: Actor,
-        proposal_id: str,
-        *,
-        source: Channel,
-        delivery_key: str,
-        deadline_at: datetime,
-        authorization: EffectAuthorization | None,
-    ) -> TaskRef:
-        if deadline_at.utcoffset() is None:
-            raise ValueError("The task deadline must be timezone-aware")
+                existing = await (
+                    await conn.execute(
+                        "SELECT status, result FROM effects WHERE id = %(id)s",
+                        {"id": effect_id},
+                    )
+                ).fetchone()
 
-        parsed_id = _uuid(proposal_id)
-        async with self._connection() as conn, conn.transaction():
-            async with conn.cursor(row_factory=class_row(_ScopedTask)) as cursor:
-                await cursor.execute(
-                    SQL("""
-                        SELECT {} FROM tasks WHERE owner_id = %s
-                          AND id = (SELECT origin_task_id FROM proposals WHERE id = %s)
-                        FOR NO KEY UPDATE
-                    """).format(_SCOPED_TASK_COLUMNS),
-                    (actor.owner_id, parsed_id),
+                if existing is None:
+                    msg = "effect_not_found"
+                    raise AssistantError(msg, f"Effect {effect_id} not found")
+
+                existing_status = _effect_status(_str(existing, "status"))
+                existing_res = object_value(existing["result"]) if existing["result"] is not None else None
+                if (
+                    existing_status == status
+                    and existing_res is not None
+                    and encode_json(existing_res) == encode_json(result)
+                ):
+                    return
+
+                msg = "effect_outcome_conflict"
+                raise ConflictError(msg, "Effect outcome was already recorded with different data")
+
+    # --- ReminderStore ---
+
+    async def list_reminders(self, owner_id: str, *, limit: int) -> tuple[Reminder, ...]:
+        with _translate_store_errors():
+            async with self._pool.connection() as raw_conn:
+                async with raw_conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        """
+                        SELECT r.id, r.message, r.scheduled_at, r.timezone, r.status,
+                               d.status AS delivery_status
+                        FROM reminders r
+                        LEFT JOIN deliveries d ON d.reminder_id = r.id
+                        WHERE r.owner_id = %(owner_id)s
+                        ORDER BY r.scheduled_at ASC, r.id ASC
+                        LIMIT %(limit)s
+                        """,
+                        {"owner_id": owner_id, "limit": limit},
+                    )
+                    rows = await cur.fetchall()
+
+                return tuple(_reminder_from_row(row) for row in rows)
+
+    async def get_reminder(self, owner_id: str, reminder_id: UUID) -> Reminder:
+        with _translate_store_errors():
+            async with self._pool.connection() as raw_conn:
+                async with raw_conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        """
+                        SELECT r.id, r.message, r.scheduled_at, r.timezone, r.status,
+                               d.status AS delivery_status
+                        FROM reminders r
+                        LEFT JOIN deliveries d ON d.reminder_id = r.id
+                        WHERE r.id = %(id)s AND r.owner_id = %(owner_id)s
+                        """,
+                        {"id": reminder_id, "owner_id": owner_id},
+                    )
+                    row = await cur.fetchone()
+
+                if row is None:
+                    msg = "reminder_not_found"
+                    raise AssistantError(msg, f"Reminder {reminder_id} not found")
+
+                return _reminder_from_row(row)
+
+    async def create_reminder_with_effect(
+        self, scope: Scope, proposal_id: UUID, draft: ReminderDraft
+    ) -> OperationResult:
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                task_row = await (
+                    await conn.execute(
+                        queries.LOCK_TASK,
+                        {"task_id": scope.task_id, "owner_id": scope.owner_id},
+                    )
+                ).fetchone()
+
+                if (
+                    task_row is None
+                    or _task_status(_str(task_row, "status")) != "running"
+                    or _task_kind(_str(task_row, "kind")) != "effect"
+                    or _bool(task_row, "cancel_requested")
+                ):
+                    msg = "task_not_running"
+                    raise ConflictError(msg, "Effect task is not running")
+
+                effect_id = uuid4()
+                inserted = await (
+                    await conn.execute(
+                        queries.RECORD_INTENT,
+                        {
+                            "id": effect_id,
+                            "task_id": scope.task_id,
+                            "invocation_key": str(proposal_id),
+                            "tool_name": "create_reminder",
+                        },
+                    )
+                ).fetchone()
+
+                if inserted is None:
+                    msg = "effect_already_recorded"
+                    raise FatalExecutionError(msg, "Reminder creation intent already exists")
+
+                now_row = await (await conn.execute("SELECT clock_timestamp() AS now_ts")).fetchone()
+
+                if now_row is None or draft.scheduled_at <= _dt(now_row, "now_ts"):
+                    err_content: Object = {
+                        "code": "reminder_in_past",
+                        "message": "Reminder time is no longer in the future",
+                    }
+
+                    await conn.execute(
+                        queries.RECORD_OUTCOME,
+                        {"effect_id": effect_id, "status": "failed", "result": Jsonb(err_content)},
+                    )
+
+                    return OperationResult("failed", err_content, effect=EffectObservation("failed", err_content))
+
+                reminder_id = uuid4()
+                await conn.execute(
+                    """
+                        INSERT INTO reminders (
+                            id, origin_task_id, conversation_id, owner_id, message, scheduled_at, timezone
+                        )
+                        VALUES (
+                            %(id)s, %(origin_task_id)s, %(conversation_id)s, %(owner_id)s,
+                            %(message)s, %(scheduled_at)s, %(timezone)s
+                        )
+                        """,
+                    {
+                        "id": reminder_id,
+                        "origin_task_id": scope.task_id,
+                        "conversation_id": scope.conversation_id,
+                        "owner_id": scope.owner_id,
+                        "message": draft.message,
+                        "scheduled_at": draft.scheduled_at,
+                        "timezone": draft.timezone,
+                    },
                 )
-                origin = await cursor.fetchone()
 
-            if origin is None or parsed_id is None:
-                raise StoreNotFoundError("Proposal not found")
+                content: Object = {
+                    "id": str(reminder_id),
+                    "message": draft.message,
+                    "scheduled_at": draft.scheduled_at.isoformat(),
+                    "timezone": draft.timezone,
+                    "status": "scheduled",
+                }
 
-            if origin.status != "completed":
-                raise StoreConflictError("The proposal's origin task must complete successfully")
-
-            async with conn.cursor(row_factory=class_row(_ProposalAuthorization)) as cursor:
-                await cursor.execute(
-                    "SELECT policy_version, workspace_version, grants FROM proposals WHERE id = %s FOR NO KEY UPDATE",
-                    (parsed_id,),
+                await conn.execute(
+                    queries.RECORD_OUTCOME,
+                    {"effect_id": effect_id, "status": "succeeded", "result": Jsonb(content)},
                 )
-                approved = await cursor.fetchone()
-            assert approved is not None
 
-            previous = await conn.execute(
-                "SELECT id::text, source, delivery_key FROM tasks WHERE proposal_id = %s",
-                (parsed_id,),
-            )
-            row = await previous.fetchone()
-            if row is not None:
-                # The original delivery is replayable even after the approval expires.
-                if (row[1], row[2]) != (source, delivery_key):
-                    raise StoreConflictError("Proposal already confirmed by a different delivery")
+                return OperationResult("ok", content, effect=EffectObservation("succeeded", content))
 
-                return TaskRef(row[0], actor.owner_id)
+    async def cancel_reminder_with_effect(self, scope: Scope, proposal_id: UUID, reminder_id: UUID) -> OperationResult:
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                task_row = await (
+                    await conn.execute(
+                        queries.LOCK_TASK,
+                        {"task_id": scope.task_id, "owner_id": scope.owner_id},
+                    )
+                ).fetchone()
 
-            if authorization is None:
-                raise StoreConflictError("Proposal authorization is no longer current")
+                if (
+                    task_row is None
+                    or _task_status(_str(task_row, "status")) != "running"
+                    or _task_kind(_str(task_row, "kind")) != "effect"
+                    or _bool(task_row, "cancel_requested")
+                ):
+                    msg = "task_not_running"
+                    raise ConflictError(msg, "Effect task is not running")
 
-            conversation = await _get_conversation(conn, actor, UUID(origin.conversation_id), lock=True)
-            if conversation is None or (conversation.workspace_id, conversation.target_os) != (
-                origin.workspace_id,
-                origin.target_os,
-            ):
-                raise StoreConflictError("Proposal workspace binding changed")
+                effect_id = uuid4()
+                inserted = await (
+                    await conn.execute(
+                        queries.RECORD_INTENT,
+                        {
+                            "id": effect_id,
+                            "task_id": scope.task_id,
+                            "invocation_key": str(proposal_id),
+                            "tool_name": "cancel_reminder",
+                        },
+                    )
+                ).fetchone()
 
-            original_grants = frozenset(approved.grants)
-            if (approved.policy_version, approved.workspace_version) != (
-                authorization.policy_version,
-                authorization.workspace_version,
-            ):
-                raise StoreConflictError("Proposal policy or workspace version is stale")
+                if inserted is None:
+                    msg = "effect_already_recorded"
+                    raise FatalExecutionError(msg, "Reminder cancel intent already exists")
 
-            if not (original_grants <= authorization.grants and original_grants <= frozenset(origin.grants)):
-                raise StoreConflictError("Proposal permissions are no longer authorized")
+                cancelled = await (
+                    await conn.execute(
+                        queries.CANCEL_REMINDER,
+                        {"id": reminder_id, "owner_id": scope.owner_id},
+                    )
+                ).fetchone()
 
-            inserted = await conn.execute(
-                """
-                INSERT INTO tasks (
-                    conversation_id, owner_id, source, delivery_key, workspace_id, target_os, grants,
-                    deadline_at, kind, proposal_id
+                if cancelled is not None:
+                    content: Object = {"id": str(reminder_id), "status": "cancelled"}
+
+                    await conn.execute(
+                        queries.RECORD_OUTCOME,
+                        {"effect_id": effect_id, "status": "succeeded", "result": Jsonb(content)},
+                    )
+
+                    return OperationResult("ok", content, effect=EffectObservation("succeeded", content))
+
+                existing = await (
+                    await conn.execute(
+                        "SELECT status FROM reminders WHERE id = %(id)s AND owner_id = %(owner_id)s FOR UPDATE",
+                        {"id": reminder_id, "owner_id": scope.owner_id},
+                    )
+                ).fetchone()
+
+                if existing is not None and _str(existing, "status") == "cancelled":
+                    content = {"id": str(reminder_id), "status": "cancelled"}
+
+                    await conn.execute(
+                        queries.RECORD_OUTCOME,
+                        {"effect_id": effect_id, "status": "succeeded", "result": Jsonb(content)},
+                    )
+
+                    return OperationResult("ok", content, effect=EffectObservation("succeeded", content))
+
+                err_code = "reminder_not_cancellable" if existing is not None else "reminder_not_found"
+                err_msg = "Reminder has already entered delivery" if existing is not None else "Reminder not found"
+                err_content: Object = {"code": err_code, "message": err_msg}
+
+                await conn.execute(
+                    queries.RECORD_OUTCOME,
+                    {"effect_id": effect_id, "status": "failed", "result": Jsonb(err_content)},
                 )
-                SELECT %s, %s, %s, %s, %s, %s, %s, %s, 'effect', id
-                FROM proposals WHERE id = %s AND expires_at > clock_timestamp()
-                ON CONFLICT (owner_id, source, delivery_key) DO NOTHING
-                RETURNING id::text
-                """,
-                (
-                    UUID(origin.conversation_id),
-                    actor.owner_id,
-                    source,
-                    delivery_key,
-                    origin.workspace_id,
-                    origin.target_os,
-                    approved.grants,
-                    deadline_at,
-                    parsed_id,
-                ),
-            )
-            row = await inserted.fetchone()
-            if row is None:
-                raise StoreConflictError("The proposal expired or the delivery key is already in use")
 
-            task_id: str = row[0]
-            await _append_effect_event(conn, task_id, "confirmed")
-            return TaskRef(task_id, actor.owner_id)
+                return OperationResult("failed", err_content, effect=EffectObservation("failed", err_content))
 
-    async def record_intent(self, scope: Scope, tool_name: str, invocation_key: str) -> EffectIntent:
-        async with self._connection() as conn, conn.transaction():
-            task = await _lock_running_scope(conn, scope)
-            async with conn.cursor(row_factory=class_row(EffectRecord)) as cursor:
-                await cursor.execute(
-                    SQL("SELECT {} FROM effects WHERE task_id = %s AND invocation_key = %s").format(_EFFECT_COLUMNS),
-                    (int(task.id), invocation_key),
+    # --- ReminderSchedule ---
+
+    async def enqueue_due(self, *, destination: int, limit: int) -> int:
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                due_rows = await (await conn.execute(queries.DUE_REMINDERS, {"limit": limit})).fetchall()
+
+                count = 0
+                for row in due_rows:
+                    reminder_id = _uuid(row, "id")
+                    message = _str(row, "message")
+
+                    await conn.execute(
+                        """
+                            INSERT INTO deliveries (id, reminder_id, destination, text, buttons)
+                            VALUES (%(id)s, %(reminder_id)s, %(destination)s, %(text)s, '[]'::JSONB)
+                            ON CONFLICT (reminder_id) DO NOTHING
+                            """,
+                        {
+                            "id": uuid4(),
+                            "reminder_id": reminder_id,
+                            "destination": destination,
+                            "text": message,
+                        },
+                    )
+                    enqueued = await (await conn.execute(queries.ENQUEUE_REMINDER, {"id": reminder_id})).fetchone()
+
+                    if enqueued is not None:
+                        count += 1
+
+                return count
+
+    # --- Outbox ---
+
+    async def recover_deliveries(self) -> int:
+        with _translate_store_errors():
+            async with self._pool.connection() as raw_conn, raw_conn.transaction():
+                cur = await raw_conn.execute(queries.RECOVER_DELIVERIES)
+
+                return max(0, cur.rowcount)
+
+    async def claim_delivery(self) -> Delivery | None:
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                row = await (await conn.execute(queries.CLAIM_DELIVERY)).fetchone()
+
+                if row is None:
+                    return None
+
+                raw_buttons = row["buttons"]
+                buttons: list[Object] = []
+                if isinstance(raw_buttons, list):
+                    buttons.extend(object_value(item) for item in raw_buttons)
+
+                return Delivery(
+                    id=_uuid(row, "id"),
+                    destination=_int(row, "destination"),
+                    text=_str(row, "text"),
+                    buttons=tuple(buttons),
+                    attempt_count=_int(row, "attempt_count"),
                 )
-                existing = await cursor.fetchone()
-                if existing is not None:
-                    if existing.tool_name != tool_name:
-                        raise StoreConflictError("Invocation key already used for a different tool")
 
-                    return EffectIntent(existing, created=False)
+    async def finish_delivery(self, delivery: Delivery, result: SendResult) -> None:
+        status: str
+        next_attempt_at: datetime | None = None
 
-                if task.cancel_requested:
-                    raise StoreConflictError("The task has a pending cancellation")
-
-                await cursor.execute(
-                    SQL("""
-                        INSERT INTO effects (id, task_id, invocation_key, tool_name)
-                        VALUES (%s, %s, %s, %s)
-                        RETURNING {}
-                    """).format(_EFFECT_COLUMNS),
-                    (uuid4(), int(task.id), invocation_key, tool_name),
-                )
-                effect = await cursor.fetchone()
-                assert effect is not None
-                return EffectIntent(effect, created=True)
-
-    async def record_outcome(self, effect_id: str, status: EffectOutcome) -> None:
-        if status not in ("succeeded", "failed", "uncertain"):
-            raise ValueError("The effect outcome must be terminal")
-
-        parsed_id = _uuid(effect_id)
-        async with self._connection() as conn, conn.transaction():
-            task = await conn.execute(
-                "SELECT 1 FROM tasks WHERE id = (SELECT task_id FROM effects WHERE id = %s) FOR NO KEY UPDATE",
-                (parsed_id,),
-            )
-            if await task.fetchone() is None:
-                raise StoreNotFoundError("Effect not found")
-
-            cursor = await conn.execute("SELECT status FROM effects WHERE id = %s", (parsed_id,))
-            row = await cursor.fetchone()
-            assert row is not None
-            if row[0] == status:
-                return
-
-            if row[0] != "pending":
-                raise StoreConflictError("Effect already finished with a different outcome")
-
-            # A late observation can resolve an intent after the job itself finished as uncertain.
-            await conn.execute(
-                "UPDATE effects SET status = %s, finished_at = clock_timestamp() WHERE id = %s",
-                (status, parsed_id),
-            )
-
-    async def has_unresolved_effects(self, task_id: str) -> bool:
-        async with self._connection() as conn:
-            return await _has_effects(conn, _task_id(task_id), _UNRESOLVED_EFFECTS)
-
-    async def has_effects(self, task_id: str) -> bool:
-        async with self._connection() as conn:
-            return await _has_effects(conn, _task_id(task_id))
-
-    async def request_cancel(self, actor: Actor, task_id: str) -> TaskStatus | None:
-        async with self._connection() as conn, conn.transaction():
-            task = await _get_task(conn, TaskRef(task_id, actor.owner_id), lock=True)
-            if task is None:
-                return None
-
-            if task.status == "queued":
-                await _persist_outcome(conn, task, _with_telegram_delivery(task, TaskOutcome("cancelled")), ())
-                return "cancelled"
-
-            if task.status == "running" and not task.cancel_requested:
-                await conn.execute("UPDATE tasks SET cancel_requested = TRUE WHERE id = %s", (int(task.id),))
-
-            return task.status
-
-    async def is_cancel_requested(self, task: TaskRef) -> bool:
-        async with self._connection() as conn:
-            cursor = await conn.execute(
-                "SELECT cancel_requested FROM tasks WHERE id = %s AND owner_id = %s",
-                (_task_id(task.id), task.owner_id),
-            )
-            row = await cursor.fetchone()
-            if row is None:
-                raise StoreNotFoundError("Task not found")
-
-            flag: bool = row[0]
-            return flag
-
-    async def finish(self, task: TaskRef, outcome: TaskOutcome, *, reconcile: bool = False) -> TerminalStatus:
-        async with self._connection() as conn, conn.transaction():
-            view = await _get_task(conn, task, lock=True)
-            if view is None:
-                raise StoreNotFoundError("Task not found")
-
-            if view.status == "queued":
-                raise StoreConflictError("A queued task must be claimed before it can finish")
-
-            if view.status == "running" and outcome.status != "uncertain":
-                if await _has_effects(conn, int(view.id), _UNRESOLVED_EFFECTS):
-                    if not reconcile:
-                        raise StoreConflictError("A task with unresolved effects must finish as uncertain")
-
-                    outcome = TaskOutcome("uncertain", error_code="unresolved_effects")
-                elif view.cancel_requested and outcome.status != "cancelled":
-                    if not reconcile:
-                        raise StoreConflictError("The task has a pending cancellation")
-
-                    outcome = TaskOutcome("cancelled", error_code="cancelled")
-
-            # Keep cancellation outcomes written by earlier versions replayable.
-            if outcome.status == "cancelled" and view.error_code == CANCELLED_AFTER_EFFECTS:
-                outcome = replace(outcome, error_code=CANCELLED_AFTER_EFFECTS)
-
-            if reconcile or outcome.error_code == CANCELLED_AFTER_EFFECTS:
-                outcome = _with_telegram_delivery(view, outcome)
-
-            # Store and compare the same JSON text, including escapes and numeric representations.
-            messages = tuple(
-                dumps(message, sort_keys=True, separators=(",", ":"), allow_nan=False)
-                for message in _validate_outcome(view, outcome)
-            )
-            if view.status != "running":
-                await _check_replay(conn, view, outcome, messages)
-                return outcome.status
-
-            if outcome.delivery is not None and outcome.delivery.channel != view.source:
-                raise ValueError("The delivery channel must match the task source")
-
-            if outcome.status != "completed" and await _has_effects(conn, int(view.id), ("succeeded",)):
-                outcome = _with_telegram_delivery(view, outcome, completed_effects=True)
-
-            await _persist_outcome(conn, view, outcome, messages)
-            return outcome.status
-
-
-async def _check_worker_lock(conn: AsyncConnection[TupleRow], query: str) -> bool:
-    cursor = await conn.execute(query, _WORKER_LOCK)
-    row = await cursor.fetchone()
-    assert row is not None
-    held: bool = row[0]
-    return held
-
-
-async def _claim_next(conn: AsyncConnection[TupleRow]) -> Job | None:
-    async with conn.transaction(), conn.cursor(row_factory=class_row(_ScopedTask)) as cursor:
-        await cursor.execute(
-            SQL("""
-            WITH next_task AS (
-                SELECT id FROM tasks WHERE status = 'queued' ORDER BY id LIMIT 1 FOR UPDATE
-            )
-            UPDATE tasks SET status = 'running', started_at = clock_timestamp()
-            WHERE id = (SELECT id FROM next_task)
-            RETURNING {}
-            """).format(_SCOPED_TASK_COLUMNS)
-        )
-        task = await cursor.fetchone()
-        if task is None:
-            return None
-
-        if task.kind == "turn":
-            assert task.text is not None
-            return TurnJob(task.scope, task.text, task.deadline_at, task.source)
-
-        assert task.proposal_id is not None
-        effect = await _get_approved_effect(conn, task.proposal_id)
-        return EffectJob(task.scope, effect, task.deadline_at, task.source)
-
-
-async def _recover_interrupted(conn: AsyncConnection[TupleRow]) -> int:
-    async with conn.transaction(), conn.cursor(row_factory=class_row(TaskView)) as cursor:
-        await cursor.execute(
-            SQL("SELECT {} FROM tasks WHERE status = 'running' ORDER BY id FOR NO KEY UPDATE").format(
-                _TASK_VIEW_COLUMNS
-            )
-        )
-        interrupted = await cursor.fetchall()
-        for view in interrupted:
-            if view.cancel_requested:
-                if await _has_effects(conn, int(view.id), _UNRESOLVED_EFFECTS):
-                    outcome = TaskOutcome("uncertain", error_code="interrupted_effects")
-                else:
-                    outcome = TaskOutcome("cancelled", error_code="cancelled")
-            elif await _has_effects(conn, int(view.id)):
-                outcome = TaskOutcome("uncertain", error_code="interrupted_effects")
-            else:
-                outcome = TaskOutcome("failed", error_code="interrupted")
-
-            completed_effects = await _has_effects(conn, int(view.id), ("succeeded",))
-            await _persist_outcome(
-                conn, view, _with_telegram_delivery(view, outcome, completed_effects=completed_effects), ()
-            )
-
-        return len(interrupted)
-
-
-def _uuid(value: str) -> UUID | None:
-    try:
-        return UUID(value)
-    except ValueError:
-        return None
-
-
-def _task_id(value: str) -> int | None:
-    if len(value) > 19 or not (value.isascii() and value.isdecimal()):
-        return None
-
-    number = int(value)
-    return number if 0 < number <= 2**63 - 1 else None
-
-
-def _as_vector(embedding: Embedding) -> Vector:
-    if not embedding.model.strip():
-        raise ValueError("The embedding model must identify a compatible embedding space")
-
-    if not 1 <= len(embedding.vector) <= 16_000:
-        raise ValueError("The embedding dimension must be between 1 and 16000")
-
-    if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in embedding.vector):
-        raise ValueError("Embedding components must be real numbers")
-
-    try:
-        vector = Vector(list(embedding.vector))
-    except OverflowError as exc:
-        raise ValueError("Embedding components must fit in float32") from exc
-
-    # Conversion can overflow to infinity or round every component to zero.
-    components = vector.to_list()
-    if not all(map(isfinite, components)) or not any(components):
-        raise ValueError("The embedding must be finite and nonzero in float32")
-
-    return vector
-
-
-async def _get_conversation(
-    conn: AsyncConnection[TupleRow], actor: Actor, conversation_id: UUID | None, *, lock: bool = False
-) -> Conversation | None:
-    query = SQL("SELECT {} FROM conversations WHERE id = %s AND owner_id = %s").format(_CONVERSATION_COLUMNS)
-    if lock:
-        query += SQL(" FOR NO KEY UPDATE")
-
-    async with conn.cursor(row_factory=class_row(Conversation)) as cursor:
-        await cursor.execute(query, (conversation_id, actor.owner_id))
-        return await cursor.fetchone()
-
-
-async def _get_task(conn: AsyncConnection[TupleRow], task: TaskRef, *, lock: bool = False) -> TaskView | None:
-    columns: Composable = _TASK_VIEW_COLUMNS
-    if not lock:
-        columns += SQL("""
-            , EXISTS (SELECT 1 FROM effects WHERE task_id = tasks.id AND status = 'succeeded') AS completed_effects
-        """)
-
-    query = SQL("SELECT {} FROM tasks WHERE id = %s AND owner_id = %s").format(columns)
-    if lock:
-        query += SQL(" FOR NO KEY UPDATE")
-
-    async with conn.cursor(row_factory=class_row(TaskView)) as cursor:
-        await cursor.execute(query, (_task_id(task.id), task.owner_id))
-        return await cursor.fetchone()
-
-
-async def _get_summary(conn: AsyncConnection[TupleRow], conversation_id: UUID | None) -> Summary | None:
-    async with conn.cursor(row_factory=class_row(Summary)) as cursor:
-        await cursor.execute("SELECT through_seq, text FROM summaries WHERE conversation_id = %s", (conversation_id,))
-        return await cursor.fetchone()
-
-
-async def _read_history(
-    conn: AsyncConnection[TupleRow], conversation_id: UUID | None, after_seq: int
-) -> tuple[ConversationItem, ...]:
-    cursor = await conn.execute(
-        """
-        SELECT seq, task_id::text, data, created_at, kind FROM history_items
-        WHERE conversation_id = %s AND seq > %s ORDER BY seq
-        """,
-        (conversation_id, after_seq),
-    )
-    items: list[ConversationItem] = []
-    async for seq, task_id, data, created_at, kind in cursor:
-        if kind == "message":
-            items.append(MessageRecord(seq, task_id, data, created_at))
+        if result.status == "sent":
+            status = "sent"
+        elif result.status == "rejected_temporary" and delivery.attempt_count < 3:
+            status = "pending"
+            next_attempt_at = result.retry_at or (datetime.now(UTC) + timedelta(seconds=5))
+        elif result.status in {"rejected_temporary", "rejected_permanent"}:
+            status = "failed"
         else:
-            items.append(
-                ApplicationEvent(
-                    seq,
-                    task_id,
-                    data["name"],
-                    data["proposal_id"],
-                    data["tool_name"],
-                    data["result"],
-                    data["error_code"],
-                    created_at,
-                )
-            )
+            status = "uncertain"
 
-    return tuple(items)
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                updated = await (
+                    await conn.execute(
+                        queries.FINISH_DELIVERY,
+                        {
+                            "id": delivery.id,
+                            "status": status,
+                            "external_message_id": result.external_message_id,
+                            "error_code": result.error_code,
+                            "next_attempt_at": next_attempt_at,
+                            "attempt_count": delivery.attempt_count,
+                        },
+                    )
+                ).fetchone()
 
+                if updated is None:
+                    msg = "delivery_conflict"
+                    raise ConflictError(msg, f"Delivery {delivery.id} was not in sending state")
 
-async def _lock_running_scope(conn: AsyncConnection[TupleRow], scope: Scope) -> _ScopedTask:
-    async with conn.cursor(row_factory=class_row(_ScopedTask)) as cursor:
-        await cursor.execute(
-            SQL("SELECT {} FROM tasks WHERE id = %s AND owner_id = %s FOR NO KEY UPDATE").format(_SCOPED_TASK_COLUMNS),
-            (_task_id(scope.task), scope.owner),
-        )
-        task = await cursor.fetchone()
+    # --- TelegramUpdates ---
 
-    if task is None:
-        raise StoreNotFoundError("Task not found")
+    async def checkpoint(self, bot_id: int) -> tuple[UUID, int | None, datetime | None]:
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                row = await (
+                    await conn.execute(
+                        (
+                            "SELECT generation, next_offset, last_update_at "
+                            "FROM telegram_checkpoint WHERE bot_id = %(bot_id)s"
+                        ),
+                        {"bot_id": bot_id},
+                    )
+                ).fetchone()
 
-    if task.status != "running":
-        raise StoreConflictError("The task must be running")
+                if row is None:
+                    gen = uuid4()
+                    await conn.execute(
+                        """
+                        INSERT INTO telegram_checkpoint (bot_id, generation)
+                        VALUES (%(bot_id)s, %(generation)s)
+                        ON CONFLICT (bot_id) DO NOTHING
+                        """,
+                        {"bot_id": bot_id, "generation": gen},
+                    )
 
-    if (scope.conversation, scope.workspace, scope.target_os) != (
-        task.conversation_id,
-        task.workspace_id,
-        task.target_os,
-    ) or not scope.grants <= frozenset(task.grants):
-        raise StoreConflictError("Scope does not match the persisted task")
+                    row = await (
+                        await conn.execute(
+                            (
+                                "SELECT generation, next_offset, last_update_at "
+                                "FROM telegram_checkpoint WHERE bot_id = %(bot_id)s"
+                            ),
+                            {"bot_id": bot_id},
+                        )
+                    ).fetchone()
 
-    return task
+                if row is None:
+                    msg = "store_unavailable"
+                    raise PersistenceError(msg, "Failed to read telegram checkpoint")
 
+                raw_offset = row["next_offset"]
+                next_offset = _int(row, "next_offset") if raw_offset is not None else None
+                return _uuid(row, "generation"), next_offset, _opt_dt(row, "last_update_at")
 
-async def _get_approved_effect(conn: AsyncConnection[TupleRow], proposal_id: str) -> ApprovedEffect:
-    async with conn.cursor(row_factory=class_row(ApprovedEffect)) as cursor:
-        await cursor.execute(
-            """
-            SELECT id::text AS proposal_id, tool_name, arguments_json, policy_version, workspace_version
-            FROM proposals WHERE id = %s
-            """,
-            (UUID(proposal_id),),
-        )
-        effect = await cursor.fetchone()
-        assert effect is not None  # The job holds a foreign key to the proposal.
-        return effect
+    async def advance(self, bot_id: int, generation: UUID, update_id: int) -> None:
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                updated = await (
+                    await conn.execute(
+                        """
+                            UPDATE telegram_checkpoint
+                            SET next_offset = %(next_offset)s,
+                                last_update_at = clock_timestamp(),
+                                updated_at = clock_timestamp()
+                            WHERE bot_id = %(bot_id)s
+                              AND generation = %(generation)s
+                              AND (next_offset IS NULL OR next_offset <= %(next_offset)s)
+                            RETURNING bot_id
+                            """,
+                        {"bot_id": bot_id, "generation": generation, "next_offset": update_id + 1},
+                    )
+                ).fetchone()
 
+                if updated is None:
+                    msg = "checkpoint_conflict"
+                    raise ConflictError(msg, "Telegram checkpoint generation or offset mismatch")
 
-async def _has_effects(
-    conn: AsyncConnection[TupleRow], task_id: int | None, statuses: tuple[EffectStatus, ...] = ()
-) -> bool:
-    cursor = await conn.execute(
-        """
-        SELECT EXISTS (
-            SELECT 1 FROM effects WHERE task_id = %s AND (%s OR status = ANY(%s))
-        )
-        """,
-        (task_id, not statuses, list(statuses)),
-    )
-    row = await cursor.fetchone()
-    assert row is not None
-    exists: bool = row[0]
-    return exists
+    async def reset_offset(self, bot_id: int, generation: UUID) -> UUID:
+        new_generation = uuid4()
 
+        with _translate_store_errors():
+            async with self._pool.connection() as conn, conn.transaction():
+                updated = await (
+                    await conn.execute(
+                        """
+                            UPDATE telegram_checkpoint
+                            SET generation = %(new_generation)s,
+                                next_offset = NULL,
+                                last_update_at = NULL,
+                                updated_at = clock_timestamp()
+                            WHERE bot_id = %(bot_id)s AND generation = %(generation)s
+                            RETURNING generation
+                            """,
+                        {
+                            "bot_id": bot_id,
+                            "generation": generation,
+                            "new_generation": new_generation,
+                        },
+                    )
+                ).fetchone()
 
-def _validate_outcome(view: TaskView, outcome: TaskOutcome) -> tuple[Obj, ...]:
-    if outcome.status == "completed":
-        if outcome.final_text is None or outcome.error_code is not None:
-            raise ValueError("A completed task requires final text and no error code")
+                if updated is None:
+                    msg = "checkpoint_conflict"
+                    raise ConflictError(msg, "Telegram checkpoint generation mismatch")
 
-        if view.kind == "effect":
-            if outcome.output is not None:
-                raise ValueError("An approved effect cannot publish a transcript")
+                return _uuid(updated, "generation")
 
-            return ()
+    # --- Helpers ---
 
-        if outcome.output is None:
-            raise ValueError("A completed turn requires a transcript")
-
-        messages = outcome.output.messages
-        if len(messages) < 2:
-            raise ValueError("A completed transcript requires an initial user message and a final assistant message")
-
-        first, last = messages[0], messages[-1]
-        if first.get("role") != "user" or first.get("content") != view.text:
-            raise ValueError("The initial user message does not match the task text")
-
-        if last.get("role") != "assistant" or last.get("content") != outcome.final_text:
-            raise ValueError("The final assistant message does not match the final text")
-
-        return messages
-
-    if outcome.output is not None or outcome.final_text is not None:
-        raise ValueError("Only completed tasks can publish a transcript or final text")
-
-    if outcome.status in ("failed", "uncertain") and outcome.error_code is None:
-        raise ValueError("A failed or uncertain task requires an error code")
-
-    return ()
-
-
-def _with_telegram_delivery(view: TaskView, outcome: TaskOutcome, *, completed_effects: bool = False) -> TaskOutcome:
-    if view.source != "telegram":
-        return outcome
-
-    if outcome.status == "cancelled" and outcome.error_code == CANCELLED_AFTER_EFFECTS:
-        return replace(
-            outcome, delivery=DeliveryRequest("telegram", f"The task was cancelled. {COMPLETED_EFFECTS_WARNING}")
-        )
-
-    if outcome.delivery is not None:
-        if not completed_effects or outcome.delivery.channel != "telegram":
-            return outcome
-
-        text = outcome.delivery.text
-    else:
-        default = {
-            "completed": outcome.final_text,
-            "failed": "The task failed.",
-            "cancelled": "The task was cancelled.",
-            "uncertain": "The task stopped with uncertain external effects.",
-        }[outcome.status]
-        if default is None:
-            raise ValueError("A completed task requires final text")
-
-        text = default
-
-    if completed_effects:
-        text = f"{text}\n\n{COMPLETED_EFFECTS_WARNING}"
-
-    return replace(outcome, delivery=DeliveryRequest("telegram", text))
-
-
-async def _persist_outcome(
-    conn: AsyncConnection[TupleRow], view: TaskView, outcome: TaskOutcome, messages: tuple[str, ...]
-) -> None:
-    if view.proposal_id is not None:
-        await _append_effect_event(
-            conn,
-            view.id,
-            outcome.status,
-            result=outcome.final_text,
-            error_code=outcome.error_code,
-        )
-    elif messages:
-        await _append_history(conn, view.conversation_id, view.id, "message", messages)
-
-    final_text = PgJson(outcome.final_text) if outcome.final_text is not None else None
-    await conn.execute(
-        """
-        UPDATE tasks SET status = %s, final_text = %s, error_code = %s, finished_at = clock_timestamp()
-        WHERE id = %s
-        """,
-        (outcome.status, final_text, outcome.error_code, int(view.id)),
-    )
-
-    if outcome.delivery is not None:
-        await conn.execute(
-            "INSERT INTO deliveries (task_id, channel, text) VALUES (%s, %s, %s)",
-            (int(view.id), outcome.delivery.channel, PgJson(outcome.delivery.text)),
+    @staticmethod
+    def _memory_from_row(row: Mapping[str, object]) -> MemoryRecord:
+        return MemoryRecord(
+            id=_uuid(row, "id"),
+            source=MessageRef(conversation_id=_uuid(row, "source_conversation_id"), seq=_int(row, "source_seq")),
+            visibility=_visibility(_str(row, "visibility")),
+            content=_str(row, "content"),
+            space=_str(row, "embedding_model"),
+            dimension=_int(row, "embedding_dim"),
+            created_at=_dt(row, "created_at"),
         )
 
+    async def _load_memory(self, conn: AsyncConnection[DictRow], memory_id: UUID) -> MemoryRecord:
+        row = await (await conn.execute("SELECT * FROM memories WHERE id = %(id)s", {"id": memory_id})).fetchone()
 
-async def _append_effect_event(
-    conn: AsyncConnection[TupleRow],
-    task: str,
-    name: EffectEventName,
-    *,
-    result: str | None = None,
-    error_code: str | None = None,
-) -> None:
-    cursor = await conn.execute(
-        """
-        SELECT t.conversation_id::text, p.id::text, p.tool_name
-        FROM tasks AS t JOIN proposals AS p ON p.id = t.proposal_id
-        WHERE t.id = %s
-        """,
-        (int(task),),
-    )
-    row = await cursor.fetchone()
-    assert row is not None
-    conversation, proposal_id, tool_name = row
+        if row is None:
+            msg = "memory_not_found"
+            raise ConflictError(msg, f"Recorded memory {memory_id} no longer exists")
 
-    data = dumps(
-        {
-            "name": name,
-            "proposal_id": proposal_id,
-            "tool_name": tool_name,
-            "result": result,
-            "error_code": error_code,
-        }
-    )
-    await _append_history(conn, conversation, task, "event", (data,))
-
-
-async def _append_history(
-    conn: AsyncConnection[TupleRow], conversation: str, task: str, kind: str, items: tuple[str, ...]
-) -> None:
-    conversation_id = UUID(conversation)
-    cursor = await conn.execute(
-        "UPDATE conversations SET last_seq = last_seq + %s WHERE id = %s RETURNING last_seq",
-        (len(items), conversation_id),
-    )
-    row = await cursor.fetchone()
-    assert row is not None  # The locked task's foreign key guarantees the conversation exists.
-    first_seq: int = row[0] - len(items) + 1
-    task_id = int(task)
-
-    async with conn.cursor() as history:
-        await history.executemany(
-            "INSERT INTO history_items (conversation_id, seq, task_id, kind, data) VALUES (%s, %s, %s, %s, %s::json)",
-            [(conversation_id, seq, task_id, kind, item) for seq, item in enumerate(items, first_seq)],
-        )
-
-
-async def _check_replay(
-    conn: AsyncConnection[TupleRow], view: TaskView, outcome: TaskOutcome, messages: tuple[str, ...]
-) -> None:
-    if (view.status, view.final_text, view.error_code) != (outcome.status, outcome.final_text, outcome.error_code):
-        raise StoreConflictError("Task already finished with a different result")
-
-    if messages:
-        cursor = await conn.execute(
-            """
-            SELECT data::text FROM history_items
-            WHERE conversation_id = %s AND task_id = %s AND kind = 'message' ORDER BY seq
-            """,
-            (UUID(view.conversation_id), int(view.id)),
-        )
-        if tuple(row[0] for row in await cursor.fetchall()) != messages:
-            raise StoreConflictError("Task already finished with a different transcript")
-
-    async with conn.cursor(row_factory=class_row(DeliveryRequest)) as delivery:
-        await delivery.execute("SELECT channel, text FROM deliveries WHERE task_id = %s", (int(view.id),))
-        previous = await delivery.fetchone()
-
-    if previous == outcome.delivery:
-        return
-
-    # Late journal observations and older deliveries need no rewrite on a replay.
-    if (
-        view.source == "telegram"
-        and outcome.status != "completed"
-        and previous == _with_telegram_delivery(view, outcome, completed_effects=True).delivery
-        and await _has_effects(conn, int(view.id), ("succeeded",))
-    ):
-        return
-
-    raise StoreConflictError("Task already finished with a different delivery")
+        return self._memory_from_row(row)

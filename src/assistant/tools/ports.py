@@ -1,39 +1,62 @@
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Protocol
+from uuid import UUID
 
-from ..domain.identity import Scope
-from ..domain.json import Json, Obj
-from ..domain.tasks import Proposal
-from ..domain.tools import EffectIntent, EffectOutcome, RunResult, RunSpec
+from assistant.domain.extensions import ExtensionState
+from assistant.domain.identity import Scope
+from assistant.domain.json import Object
+from assistant.domain.reminders import Reminder
+from assistant.domain.tasks import Proposal
+from assistant.domain.time import Deadline
+from assistant.domain.tools import EffectIntent, KnownEffectStatus, OperationResult, WorkspaceRequest
+from assistant.tools.catalog import ToolDefinition
+
+type EffectObserver = Callable[[KnownEffectStatus, Object], Awaitable[None]]
+
+
+class WorkspaceBackend(Protocol):
+    @property
+    def available(self) -> bool: ...
+
+    async def execute(
+        self, scope: Scope, request: WorkspaceRequest, *, deadline: Deadline, observe: EffectObserver | None = None
+    ) -> OperationResult: ...
+
+
+class Extensions(Protocol):
+    @property
+    def skills_available(self) -> bool: ...
+
+    def mcp_definitions(self) -> tuple[ToolDefinition, ...]: ...
+
+    async def ensure_instructions(
+        self, scope: Scope, path: str, state: ExtensionState, *, deadline: Deadline
+    ) -> bool: ...
+
+    async def load_skill(self, scope: Scope, name: str, state: ExtensionState, *, deadline: Deadline) -> Object: ...
+
+    async def invoke_mcp(self, scope: Scope, name: str, args: Object, *, deadline: Deadline) -> OperationResult: ...
 
 
 class ProposalStore(Protocol):
     async def create_proposal(
-        self,
-        scope: Scope,
-        *,
-        tool_name: str,
-        arguments_json: str,
-        preview: Json,
-        policy_version: str,
-        workspace_version: str,
-        expires_at: datetime,
+        self, scope: Scope, *, tool_name: str, arguments: Object, preview: Object, expires_at: datetime
     ) -> Proposal: ...
 
 
 class EffectJournal(Protocol):
-    async def record_intent(self, scope: Scope, tool_name: str, invocation_key: str) -> EffectIntent: ...
+    async def record_intent(self, scope: Scope, *, tool_name: str, invocation_key: str) -> EffectIntent: ...
 
-    async def record_outcome(self, effect_id: str, status: EffectOutcome) -> None: ...
-
-    async def has_unresolved_effects(self, task_id: str) -> bool: ...
-
-    async def has_effects(self, task_id: str) -> bool: ...
+    async def record_outcome(self, effect_id: UUID, status: KnownEffectStatus, result: Object) -> None: ...
 
 
-class SandboxRunner(Protocol):
-    async def execute(self, scope: Scope, request: RunSpec, *, deadline: float) -> RunResult: ...
+class ReminderBackend(Protocol):
+    @property
+    def configured(self) -> bool: ...
 
+    async def list(self, owner_id: str) -> tuple[Reminder, ...]: ...
 
-type EffectObserver = Callable[[EffectOutcome, Obj], Awaitable[None]]
+    async def preview(self, scope: Scope, name: str, arguments: Object) -> Object: ...
+
+    async def apply(self, scope: Scope, proposal: Proposal) -> OperationResult: ...

@@ -1,150 +1,101 @@
-from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import Protocol
+from uuid import UUID
 
-from ..domain.identity import Actor, EffectAuthorization, Scope, TargetOS
-from ..domain.memory import (
-    ConversationItem,
-    Embedding,
-    MemoryHit,
-    MemoryRecord,
-    MemoryVisibility,
-    MessageRecord,
-    MessageRef,
-)
-from ..domain.messages import TurnOutput
-from ..domain.tasks import (
-    Channel,
-    Conversation,
-    Job,
-    Proposal,
-    SubmitRequest,
-    TaskOutcome,
-    TaskRef,
-    TaskStatus,
-    TaskView,
-    TerminalStatus,
-)
-from ..domain.tools import ApprovedEffect
-
-
-class StoreNotFoundError(LookupError):
-    """The entity is missing or inaccessible to the caller."""
-
-
-class StoreConflictError(ValueError):
-    """The request conflicts with persisted input or state."""
-
-
-class StoreUnavailableError(RuntimeError):
-    def __init__(
-        self,
-        reason: Literal[
-            "pool_acquisition_timeout", "sql_execution_timeout", "database_operation_timeout", "database_error"
-        ],
-        *,
-        retryable: bool = False,
-    ) -> None:
-        self.reason = reason
-        self.retryable = retryable
-        super().__init__(
-            {
-                "pool_acquisition_timeout": "Timed out acquiring a database connection.",
-                "sql_execution_timeout": "Database statement timed out.",
-                "database_operation_timeout": "Database operation timed out.",
-                "database_error": "Database operation failed.",
-            }[reason]
-        )
-
-
-class WorkerGuardError(RuntimeError):
-    """Exclusive daemon ownership could not be established or verified."""
-
-
-type CheckWorkerGuard = Callable[[], Awaitable[None]]
-
-
-@dataclass(frozen=True)
-class WorkerQueue:
-    check_guard: CheckWorkerGuard
-    recover_interrupted: Callable[[], Awaitable[int]]
-    claim_next: Callable[[], Awaitable[Job | None]]
+from assistant.domain.delivery import Delivery, SendResult
+from assistant.domain.identity import Authorization, RequestKey, Scope
+from assistant.domain.memory import Embedding, HistoryItem, MemoryRecord, MessageRef, Visibility
+from assistant.domain.tasks import Conversation, Job, Proposal, TaskOutcome, TaskView, TerminalStatus, TurnResult
+from assistant.domain.time import Deadline
+from assistant.domain.tools import ApprovedResult
 
 
 class ServiceStore(Protocol):
-    async def create_conversation(
-        self, actor: Actor, *, title: str, workspace_id: str, target_os: TargetOS
-    ) -> Conversation: ...
+    async def create_conversation(self, request: RequestKey, *, title: str, workspace_id: str) -> Conversation: ...
 
-    async def list_conversations(self, actor: Actor) -> tuple[Conversation, ...]: ...
+    async def list_conversations(self, owner_id: str) -> tuple[Conversation, ...]: ...
 
-    async def get_conversation(self, actor: Actor, conversation_id: str) -> Conversation | None: ...
+    async def submit(
+        self,
+        request: RequestKey,
+        conversation_id: UUID,
+        *,
+        text: str,
+        authorization: Authorization,
+        queue_seconds: float,
+    ) -> int: ...
 
-    async def enqueue(
-        self, actor: Actor, request: SubmitRequest, *, expected_binding: tuple[str, TargetOS] | None = None
-    ) -> TaskRef: ...
+    async def task(self, owner_id: str, task_id: int) -> TaskView: ...
 
-    async def get_task(self, actor: Actor, task_id: str) -> TaskView | None: ...
+    async def history_page(
+        self, owner_id: str, conversation_id: UUID, *, after_seq: int, limit: int
+    ) -> tuple[HistoryItem, ...]: ...
 
-    async def list_history(
-        self, actor: Actor, conversation_id: str, after_seq: int = 0
-    ) -> tuple[ConversationItem, ...] | None: ...
+    async def cancel(self, request: RequestKey, task_id: int) -> TaskView: ...
 
-    async def request_cancel(self, actor: Actor, task_id: str) -> TaskStatus | None: ...
+    async def proposal(self, owner_id: str, proposal_id: UUID) -> Proposal: ...
 
-
-class WorkerStore(Protocol):
-    def worker_guard(self, timeout_seconds: float) -> AbstractAsyncContextManager[WorkerQueue]: ...
-
-    async def get_conversation(self, actor: Actor, conversation_id: str) -> Conversation | None: ...
-
-    async def is_cancel_requested(self, task: TaskRef) -> bool: ...
-
-    async def finish(self, task: TaskRef, outcome: TaskOutcome, *, reconcile: bool = False) -> TerminalStatus: ...
+    async def confirm(
+        self, request: RequestKey, proposal_id: UUID, *, authorization: Authorization, queue_seconds: float
+    ) -> int: ...
 
 
 class MemoryStore(Protocol):
-    async def get_message(self, actor: Actor, source: MessageRef) -> MessageRecord | None: ...
+    async def reserve_remember(
+        self, request: RequestKey, source: MessageRef, visibility: Visibility, *, embedding_space: str
+    ) -> str | MemoryRecord: ...
 
-    async def insert_memory(
-        self,
-        actor: Actor,
-        source: MessageRef,
-        *,
-        visibility: MemoryVisibility,
-        content: str,
-        embedding: Embedding,
+    async def finish_remember(
+        self, request: RequestKey, source: MessageRef, visibility: Visibility, *, content: str, embedding: Embedding
     ) -> MemoryRecord: ...
 
-    async def search_memories(
-        self, actor: Actor, conversation_id: str, embedding: Embedding, *, limit: int
-    ) -> tuple[MemoryHit, ...]: ...
+    async def fail_remember(self, request: RequestKey, *, code: str, uncertain: bool) -> None: ...
 
 
-class ApprovalStore(Protocol):
-    async def get_proposal(self, actor: Actor, proposal_id: str) -> Proposal | None: ...
+class WorkerQueue(Protocol):
+    async def check_ownership(self) -> None: ...
 
-    async def confirm_and_enqueue(
-        self,
-        actor: Actor,
-        proposal_id: str,
-        *,
-        source: Channel,
-        delivery_key: str,
-        deadline_at: datetime,
-        authorization: EffectAuthorization | None,
-    ) -> TaskRef: ...
+    async def recover(self) -> None: ...
+
+    async def claim(self, *, execution_seconds: float) -> Job | None: ...
 
 
-class AgentServiceStore(ServiceStore, ApprovalStore, Protocol):
-    pass
+class WorkerStore(Protocol):
+    def worker_guard(self) -> AbstractAsyncContextManager[WorkerQueue]: ...
+
+    async def cancel_requested(self, scope: Scope) -> bool: ...
+
+    async def finish(self, scope: Scope, outcome: TaskOutcome) -> TerminalStatus: ...
 
 
-class RunTurn(Protocol):
-    async def __call__(self, scope: Scope, text: str, *, deadline: float) -> TurnOutput: ...
+class TurnExecutor(Protocol):
+    async def run(self, scope: Scope, text: str, *, deadline: Deadline) -> TurnResult: ...
 
 
-class RunEffect(Protocol):
-    async def __call__(self, scope: Scope, effect: ApprovedEffect, *, deadline: float) -> str: ...
+class EffectExecutor(Protocol):
+    async def execute_approved(self, scope: Scope, proposal: Proposal, *, deadline: Deadline) -> ApprovedResult: ...
+
+
+class ReminderSchedule(Protocol):
+    async def enqueue_due(self, *, destination: int, limit: int) -> int: ...
+
+
+class Outbox(Protocol):
+    async def recover_deliveries(self) -> int: ...
+
+    async def claim_delivery(self) -> Delivery | None: ...
+
+    async def finish_delivery(self, delivery: Delivery, result: SendResult) -> None: ...
+
+
+class DeliveryTransport(Protocol):
+    async def send(self, delivery: Delivery, *, deadline: Deadline) -> SendResult: ...
+
+
+class TelegramUpdates(Protocol):
+    async def checkpoint(self, bot_id: int) -> tuple[UUID, int | None, datetime | None]: ...
+
+    async def advance(self, bot_id: int, generation: UUID, update_id: int) -> None: ...
+
+    async def reset_offset(self, bot_id: int, generation: UUID) -> UUID: ...

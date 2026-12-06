@@ -4,12 +4,13 @@ model_list:
       model: os.environ/UPSTREAM_CHAT_MODEL
       api_base: os.environ/UPSTREAM_CHAT_BASE_URL
       api_key: os.environ/UPSTREAM_CHAT_API_KEY
-
-# Add assistant-embedding when an embedding endpoint is available.
 router_settings:
   routing_strategy: simple-shuffle
   num_retries: 0
-
+litellm_settings:
+  num_retries: 0
+  request_timeout: 90
+  turn_off_message_logging: true
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
   database_url: os.environ/DATABASE_URL

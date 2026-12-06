@@ -1,0 +1,51 @@
+name: Checks
+"on":
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+      - run: mise run check
+      - run: mise run audit
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg18-trixie
+        env:
+          POSTGRES_DB: test_barmaley
+          POSTGRES_PASSWORD: ci-postgres
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d test_barmaley"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+      - run: |
+          docker exec "$POSTGRES_CONTAINER" psql -v ON_ERROR_STOP=1 -U postgres -d test_barmaley \
+            -c 'CREATE EXTENSION vector'
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+      - run: |
+          dsn_base=postgresql://postgres:ci-postgres@127.0.0.1
+          export TEST_DATABASE_URL="$dsn_base:$POSTGRES_PORT/test_barmaley?sslmode=disable"
+          mise run test-integration
+        env:
+          POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+      - run: mise run sandbox-build
+      - run: docker pull mcp/everything:latest
+      - run: mise run test-docker

@@ -1,150 +1,77 @@
-from datetime import UTC, datetime, timedelta
-from logging import getLogger
+from uuid import UUID
 
-from ..config import AuthorizationError, RuntimeSettings
-from ..domain import (
-    Actor,
-    Channel,
-    Conversation,
-    ConversationItem,
-    Proposal,
-    SubmitRequest,
-    TaskRef,
-    TaskStatus,
-    TaskView,
-)
-from .ports import AgentServiceStore, StoreNotFoundError
-
-_log = getLogger(__name__)
+from assistant.application.ports import ServiceStore
+from assistant.domain.errors import AssistantError
+from assistant.domain.identity import Authorization, RequestKey
+from assistant.domain.json import text_value
+from assistant.domain.memory import HistoryItem
+from assistant.domain.tasks import Conversation, Proposal, TaskView
 
 
-class AgentService:
-    def __init__(self, store: AgentServiceStore, settings: RuntimeSettings) -> None:
+class ApplicationService:
+    def __init__(self, store: ServiceStore, *, owner_id: str, authorization: Authorization) -> None:
         self._store = store
-        self._settings = settings
+        self._owner_id = owner_id
+        self._authorization = authorization
 
-    async def create_conversation(self, actor: Actor, *, title: str, workspace_id: str) -> Conversation:
-        self._settings.require_owner(actor)
-        binding = self._settings.workspaces.get(workspace_id)
-        if binding is None:
-            raise AuthorizationError("Workspace binding is not authorized")
+    def _authorize(self, owner_id: str) -> None:
+        if owner_id != self._owner_id:
+            msg = "unauthorized"
+            raise AssistantError(msg, "Owner is not authorized")
 
-        if not title.strip() or "\0" in title:
-            raise ValueError("Conversation title must be nonempty text")
+    async def create_conversation(self, request: RequestKey, title: str) -> Conversation:
+        self._authorize(request.owner_id)
+        text_value(title)
+        if not title.strip() or len(title) > 200:
+            msg = "Conversation title must contain 1-200 characters"
+            raise ValueError(msg)
 
         return await self._store.create_conversation(
-            actor, title=title, workspace_id=workspace_id, target_os=binding.target_os
+            request, title=title, workspace_id=self._authorization.workspace_id
         )
 
-    async def list_conversations(self, actor: Actor) -> tuple[Conversation, ...]:
-        self._settings.require_owner(actor)
-        return await self._store.list_conversations(actor)
+    async def list_conversations(self, owner_id: str) -> tuple[Conversation, ...]:
+        self._authorize(owner_id)
 
-    async def submit(
-        self,
-        actor: Actor,
-        conversation_id: str,
-        *,
-        source: Channel,
-        delivery_key: str,
-        text: str,
-        grants: frozenset[str] = frozenset(),
-    ) -> TaskRef:
-        self._settings.require_owner(actor)
-        _validate_delivery(source, delivery_key)
-        if not text.strip():
-            raise ValueError("Turn text must not be blank")
+        return await self._store.list_conversations(owner_id)
 
-        if any(not grant.strip() or "\0" in grant for grant in grants):
-            raise ValueError("Requested grants must be nonempty text")
+    async def submit(self, request: RequestKey, conversation_id: UUID, text: str) -> int:
+        self._authorize(request.owner_id)
+        text_value(text)
+        if not text.strip() or len(text.encode("utf-8")) > 65536:
+            msg = "User request is blank or exceeds byte limit"
+            raise ValueError(msg)
 
-        conversation = await self._store.get_conversation(actor, conversation_id)
-        if conversation is None:
-            raise StoreNotFoundError("Conversation not found")
-
-        authorization = self._settings.authorize(actor, conversation.workspace_id, conversation.target_os)
-        request = SubmitRequest(
-            conversation.id, source, delivery_key, text, grants & authorization.grants, self._deadline()
+        return await self._store.submit(
+            request, conversation_id, text=text, authorization=self._authorization, queue_seconds=600
         )
-        task = await self._store.enqueue(
-            actor, request, expected_binding=(conversation.workspace_id, conversation.target_os)
-        )
-        _log.info("task_submitted", extra={"task_id": task.id, "source": source, "kind": "turn"})
-        return task
 
-    async def get_task(self, actor: Actor, task_id: str) -> TaskView:
-        self._settings.require_owner(actor)
-        task = await self._store.get_task(actor, task_id)
-        if task is None:
-            raise StoreNotFoundError("Task not found")
+    async def status(self, owner_id: str, task_id: int) -> TaskView:
+        self._authorize(owner_id)
 
-        return task
+        return await self._store.task(owner_id, task_id)
 
-    async def list_history(
-        self, actor: Actor, conversation_id: str, after_seq: int = 0
-    ) -> tuple[ConversationItem, ...]:
-        self._settings.require_owner(actor)
-        if not 0 <= after_seq < 2**63:
-            raise ValueError("History sequence must be a nonnegative bigint")
+    async def history(
+        self, owner_id: str, conversation_id: UUID, *, after_seq: int = 0, limit: int = 100
+    ) -> tuple[HistoryItem, ...]:
+        self._authorize(owner_id)
+        if after_seq < 0 or not 1 <= limit <= 100:
+            msg = "Invalid history page"
+            raise ValueError(msg)
 
-        history = await self._store.list_history(actor, conversation_id, after_seq)
-        if history is None:
-            raise StoreNotFoundError("Conversation not found")
+        return await self._store.history_page(owner_id, conversation_id, after_seq=after_seq, limit=limit)
 
-        return history
+    async def cancel(self, request: RequestKey, task_id: int) -> TaskView:
+        self._authorize(request.owner_id)
 
-    async def cancel(self, actor: Actor, task_id: str) -> TaskStatus:
-        self._settings.require_owner(actor)
-        status = await self._store.request_cancel(actor, task_id)
-        if status is None:
-            raise StoreNotFoundError("Task not found")
+        return await self._store.cancel(request, task_id)
 
-        _log.info("task_cancel_requested", extra={"task_id": task_id, "status": status})
-        return status
+    async def proposal(self, owner_id: str, proposal_id: UUID) -> Proposal:
+        self._authorize(owner_id)
 
-    async def get_proposal(self, actor: Actor, proposal_id: str) -> Proposal:
-        self._settings.require_owner(actor)
-        proposal = await self._store.get_proposal(actor, proposal_id)
-        if proposal is None:
-            raise StoreNotFoundError("Proposal not found")
+        return await self._store.proposal(owner_id, proposal_id)
 
-        return proposal
+    async def confirm(self, request: RequestKey, proposal_id: UUID) -> int:
+        self._authorize(request.owner_id)
 
-    async def confirm(self, actor: Actor, proposal_id: str, *, source: Channel, delivery_key: str) -> TaskRef:
-        self._settings.require_owner(actor)
-        _validate_delivery(source, delivery_key)
-
-        proposal = await self.get_proposal(actor, proposal_id)
-        origin = proposal.origin
-        try:
-            authorization = self._settings.authorize(actor, origin.workspace, origin.target_os)
-        except AuthorizationError:
-            authorization = None
-
-        if authorization is not None and (
-            authorization.policy_version != proposal.authorization.policy_version
-            or authorization.workspace_version != proposal.authorization.workspace_version
-            or not proposal.authorization.grants <= authorization.grants
-        ):
-            authorization = None
-
-        # A None authorization permits only an identical replay. The Store checks the current
-        # conversation binding, expiry and unique delivery atomically for new confirmations.
-        task = await self._store.confirm_and_enqueue(
-            actor,
-            proposal.id,
-            source=source,
-            delivery_key=delivery_key,
-            deadline_at=self._deadline(),
-            authorization=authorization,
-        )
-        _log.info("task_submitted", extra={"task_id": task.id, "source": source, "kind": "effect"})
-        return task
-
-    def _deadline(self) -> datetime:
-        return datetime.now(UTC) + timedelta(seconds=self._settings.task_timeout)
-
-
-def _validate_delivery(source: Channel, delivery_key: str) -> None:
-    if source not in ("cli", "telegram") or not delivery_key.strip() or "\0" in delivery_key:
-        raise ValueError("A supported source and a nonempty delivery key are required")
+        return await self._store.confirm(request, proposal_id, authorization=self._authorization, queue_seconds=600)

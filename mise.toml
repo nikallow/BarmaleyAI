@@ -1,48 +1,74 @@
 [tools]
-python = "3.14.10"
-uv = "0.13.10"
+uv = "0.13.13"
 dbmate = "2.38.2"
 
 [env]
-UV_PYTHON_DOWNLOADS = "never"
-UV_PYTHON_PREFERENCE = "only-system"
+# Keep inherited shell settings from selecting a mise-managed or system Python.
+UV_PYTHON_PREFERENCE = "only-managed"
+
+[tasks.lock]
+run = "uv lock"
 
 [tasks.sync]
-description = "Install project dependencies"
-run = "uv sync"
-
-[tasks.fmt]
-description = "Fix imports and format Python"
-run = ["uv run ruff check --fix .", "uv run ruff format ."]
-
-[tasks.lint]
-description = "Check Python style"
-run = ["uv run ruff check .", "uv run ruff format --check ."]
-
-[tasks.typecheck]
-description = "Check Python types"
-run = "uv run mypy"
-
-[tasks.test]
-description = "Run tests"
-run = "uv run pytest"
+run = "uv sync --locked"
 
 [tasks.check]
-description = "Run all local checks"
-run = ["uv run ruff check .", "uv run ruff format --check .", "uv run mypy", "uv run pytest"]
+depends = ["sync"]
+run = [
+    "uv run --no-sync ruff check --no-fix --ignore-noqa",
+    "uv run --no-sync ruff format --check",
+    "uv check --no-sync",
+    "uv run --no-sync pytest -m 'not integration and not docker'",
+]
+
+[tasks.fmt]
+depends = ["sync"]
+run = "uv run --no-sync ruff format"
+
+[tasks.fix]
+depends = ["sync"]
+run = "uv run --no-sync ruff check --fix --no-unsafe-fixes"
+
+[tasks.test]
+depends = ["sync"]
+run = "uv run --no-sync pytest -m 'not integration and not docker'"
+
+[tasks.test-integration]
+depends = ["sync"]
+run = "uv run --no-sync pytest -m integration"
+
+[tasks.test-docker]
+depends = ["sync"]
+run = "uv run --no-sync pytest -m docker"
+
+[tasks.audit]
+run = "uv audit --locked"
+
+[tasks.verify]
+run = [
+    "mise run check",
+    "mise run audit",
+    "mise run test-integration",
+    "mise run test-docker",
+]
 
 [tasks.up]
-description = "Start development infrastructure"
-run = "docker compose --env-file deploy/.env -f deploy/compose.yaml up -d"
+run = "docker compose --env-file deploy/.env up -d --wait"
 
 [tasks.down]
-description = "Stop development infrastructure"
-run = "docker compose --env-file deploy/.env -f deploy/compose.yaml down"
+run = "docker compose --env-file deploy/.env down"
 
 [tasks.migrate]
-description = "Apply application SQL migrations"
-run = "dbmate -e ASSISTANT_DATABASE_URL -d migrations --no-dump-schema migrate --strict"
+run = "dbmate --env-file .env -e ASSISTANT_DATABASE_URL -d migrations --no-dump-schema migrate --strict"
 
 [tasks.sandbox-build]
-description = "Build the local Docker sandbox image"
 run = "docker build -t barmaley-sandbox:latest deploy/sandbox"
+
+[tasks.check-config]
+run = "uv run --locked --env-file .env assistant check-config"
+
+[tasks.serve]
+run = "uv run --locked --env-file .env assistant serve"
+
+[tasks.chat]
+run = "uv run --locked --env-file .env assistant chat"

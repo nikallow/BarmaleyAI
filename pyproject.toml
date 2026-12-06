@@ -3,47 +3,123 @@ name = "barmaley-ai"
 version = "0.1.0"
 description = "Personal AI assistant"
 readme = "README.md"
-requires-python = ">=3.14,<3.15"
+requires-python = "==3.14.10"
 dependencies = [
     "httpx",
     "mcp>=2,<3",
     "pgvector",
-    "psycopg[binary,pool]",
+    "psycopg[binary]",
+    "psycopg-pool",
 ]
 
 [project.scripts]
 assistant = "assistant.bootstrap:main"
 
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "ruff==0.17.6",
+    "ty==1.2.0",
+]
+
 [build-system]
-requires = ["uv_build>=0.13.10,<0.14.0"]
+requires = ["uv_build==0.13.13"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
 module-name = "assistant"
 
-[dependency-groups]
-dev = [
-    "mypy==2.4.1",
-    "pytest==9.2.0",
-    "ruff==0.17.6",
-]
+[tool.uv]
+required-version = "==0.13.13"
+python-preference = "only-managed"
+prerelease = "disallow"
+preview-features = ["check-command", "audit-command", "lockfile-format-check"]
 
 [tool.ruff]
+required-version = "==0.17.6"
 target-version = "py314"
 line-length = 120
+src = ["src"]
+
+[tool.ruff.format]
+line-ending = "lf"
+docstring-code-format = true
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
+select = ["ALL"]
+preview = true
+ignore = [
+    # Formatter compatibility
+    "tab-indentation", "indentation-with-invalid-multiple", "indentation-with-invalid-multiple-comment", "over-indented",
+    "incorrect-blank-line-before-class", "docstring-tab-indentation", "triple-single-quotes",
+    "Q", "missing-trailing-comma", "prohibited-trailing-comma", "multi-line-implicit-string-concatenation",
 
-[tool.mypy]
-python_version = "3.14"
+    # Documentation
+    "D1", "undocumented-param",
+
+    # Repository policy
+    "CPY", "FIX", "TD",
+
+    # Design
+    "boolean-type-hint-positional-argument", "boolean-default-value-positional-argument", "magic-value-comparison",
+
+    # Runtime annotation compatibility
+    "typing-only-first-party-import", "typing-only-third-party-import", "typing-only-standard-library-import",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["assert", "implicit-namespace-package"]
+# Standalone scripts copied and executed directly inside the image.
+"deploy/sandbox/fs_helper.py" = ["implicit-namespace-package"]
+# The helper replaces its process with one of two fixed absolute shell paths.
+"deploy/sandbox/shell_helper.py" = ["implicit-namespace-package", "start-process-with-no-shell"]
+# Smoke test launches Docker directly with fixed arguments and a pytest-owned bind mount.
+"tests/integration/test_sandbox_image.py" = ["suspicious-subprocess-import", "subprocess-without-shell-equals-true"]
+# Preserve the constructor interfaces for context assembly and worker and Docker configuration.
+"src/assistant/agent/context.py" = ["too-many-arguments", "too-many-positional-arguments"]
+"src/assistant/application/worker.py" = ["too-many-arguments"]
+"src/assistant/infrastructure/docker/workspace.py" = ["too-many-arguments"]
+# Cleanup accepts an optional process and explicit socket, environment, budget and create state.
+"src/assistant/infrastructure/docker/runtime.py" = ["too-many-arguments"]
+# One PostgreSQL adapter implements the existing persistence ports used by the composition root.
+"src/assistant/infrastructure/postgres/store.py" = ["too-many-public-methods"]
+# Direct tests of terminal output, retry idempotency, and effect classification.
+"tests/unit/test_cli.py" = ["import-private-name"]
+"tests/unit/test_sandbox.py" = ["import-private-name"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.Any".msg = "Use concrete types or object with explicit narrowing."
+"typing_extensions.Any".msg = "Use concrete types or object with explicit narrowing."
+"typing.cast".msg = "Use type narrowing or runtime validation."
+"typing_extensions.cast".msg = "Use type narrowing or runtime validation."
+"typing.no_type_check".msg = "Do not disable static type checking."
+"typing.no_type_check_decorator".msg = "Do not disable static type checking."
+
+[tool.ruff.lint.pycodestyle]
+max-doc-length = 120
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ty.rules]
+all = "error"
+
+[tool.ty.analysis]
+respect-type-ignore-comments = false
+strict-equality-semantics = true
+strict-generic-narrowing = true
+
+[tool.ty.project-manager]
+project = "uv"
+
+[tool.pytest]
 strict = true
-files = ["src"]
-
-[tool.pytest.ini_options]
+filterwarnings = ["error"]
+max_warnings = 0
+addopts = ["-ra"]
 testpaths = ["tests"]
-addopts = "-ra --strict-config --strict-markers -m 'not integration and not docker'"
+pythonpath = ["src"]
 markers = [
-    "integration: requires a disposable PostgreSQL database",
+    "integration: requires a dedicated disposable PostgreSQL database",
     "docker: requires a local Docker daemon and built sandbox image",
 ]

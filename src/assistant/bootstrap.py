@@ -3,78 +3,38 @@ import asyncio
 import logging
 import os
 import signal
-from collections.abc import Awaitable, Callable, Iterator
+import sys
+from collections.abc import Generator
 from contextlib import contextmanager
 from json import dumps
 from time import monotonic
 from types import FrameType
-from typing import cast
+from typing import override
 
-from psycopg import Error
-from psycopg.conninfo import conninfo_to_dict
-from psycopg_pool import PoolTimeout
-
-from .agent.executors import ExecutorBundle, ExecutorConfigurationError, build_production_executors
-from .application.ports import WorkerGuardError
-from .application.service import AgentService
-from .application.worker import Worker, WorkerError
-from .channels.cli import CLI
-from .config import RuntimeSettings, WorkspaceBinding
-from .domain import Actor, Scope, TargetOS, TurnOutput
-from .infrastructure.postgres.store import PostgresStore
+from assistant.agent.context import ContextBuilder
+from assistant.agent.loop import AgentLoop
+from assistant.application.memory import MemoryService
+from assistant.application.reminders import ReminderService
+from assistant.application.scheduler import Scheduler
+from assistant.application.service import ApplicationService
+from assistant.application.worker import Worker
+from assistant.channels.cli import CLI
+from assistant.channels.delivery import DeliverySender
+from assistant.config import Settings, load_settings
+from assistant.domain.errors import AssistantError, UnavailableError
+from assistant.domain.time import Deadline
+from assistant.extensions.unavailable import UnavailableExtensions
+from assistant.infrastructure.docker.runtime import ContainerLimits, DockerContainerRuntime
+from assistant.infrastructure.docker.workspace import DockerWorkspaceBackend
+from assistant.infrastructure.litellm.gateway import LiteLLMGateway
+from assistant.infrastructure.local_lock import daemon_lock
+from assistant.infrastructure.postgres.pool import PostgresPool
+from assistant.infrastructure.postgres.store import PostgresStore
+from assistant.infrastructure.telegram.transport import TelegramTransport
+from assistant.tools.dispatcher import ToolDispatcher
 
 _log = logging.getLogger("assistant.bootstrap")
-
-type BuildExecutors = Callable[[PostgresStore, RuntimeSettings, str], Awaitable[ExecutorBundle]]
-_PRODUCTION_EXECUTORS: BuildExecutors = build_production_executors
-
-
-class ConfigurationError(ValueError):
-    pass
-
-
-def _required(name: str) -> str:
-    value = os.environ.get(name, "").strip()
-    if not value:
-        raise ConfigurationError(f"Set {name}.")
-
-    return value
-
-
-def _load_configuration(demo: bool) -> tuple[PostgresStore, RuntimeSettings, str]:
-    url_name = "ASSISTANT_DEMO_DATABASE_URL" if demo else "ASSISTANT_DATABASE_URL"
-    database_url = _required(url_name)
-    try:
-        database_name = conninfo_to_dict(database_url).get("dbname")
-    except Error:
-        raise ConfigurationError(f"{url_name} must be a valid PostgreSQL connection string.") from None
-
-    if not isinstance(database_name, str) or not database_name:
-        raise ConfigurationError(f"{url_name} must specify a database name.")
-    if demo and not database_name.endswith("_demo"):
-        raise ConfigurationError("The demo database name must end in _demo.")
-    if not demo and database_name.endswith("_demo"):
-        raise ConfigurationError("Database names ending in _demo are reserved for demo mode.")
-
-    owner = Actor(_required("ASSISTANT_OWNER_ID"))
-    workspace_id = _required("ASSISTANT_WORKSPACE_ID")
-    target_os = _required("ASSISTANT_TARGET_OS")
-    if target_os not in ("linux", "windows"):
-        raise ConfigurationError("ASSISTANT_TARGET_OS must be linux or windows.")
-
-    grants = frozenset(
-        grant for part in os.environ.get("ASSISTANT_ALLOWED_GRANTS", "").split(",") if (grant := part.strip())
-    )
-    binding = WorkspaceBinding(
-        cast(TargetOS, target_os), _required("ASSISTANT_WORKSPACE_VERSION"), frozenset() if demo else grants
-    )
-    settings = RuntimeSettings(owner, {workspace_id: binding}, _required("ASSISTANT_POLICY_VERSION"))
-
-    return PostgresStore(database_url, database_name=database_name), settings, workspace_id
-
-
-async def _demo_turn(scope: Scope, text: str, *, deadline: float) -> TurnOutput:
-    return TurnOutput(({"role": "user", "content": text}, {"role": "assistant", "content": f"[DEMO echo] {text}"}))
+_SHUTDOWN_GRACE_SECONDS = 15.0
 
 
 class _DaemonWatchdog:
@@ -85,10 +45,11 @@ class _DaemonWatchdog:
         self._shutdown_deadline: float | None = None
 
     @contextmanager
-    def limit(self, seconds: float) -> Iterator[None]:
+    def limit(self, seconds: float) -> Generator[None]:
         previous = self._deadline
         deadline = monotonic() + seconds
         self._deadline = deadline if previous is None else min(previous, deadline)
+
         try:
             self._arm()
             yield
@@ -104,98 +65,17 @@ class _DaemonWatchdog:
         while True:
             shutdown = self._shutdown_deadline
             deadlines = [deadline for deadline in (self._deadline, shutdown) if deadline is not None]
-            remaining = max(0.000001, min(deadlines) - monotonic()) if deadlines else 0
+            remaining = max(0.000001, min(deadlines) - monotonic()) if deadlines else 0.0
+
             signal.setitimer(signal.ITIMER_REAL, remaining)
-            # A signal handler can add a shutdown deadline while an operation arms its timer.
             if shutdown == self._shutdown_deadline:
                 return
 
 
-async def _serve(
-    store: PostgresStore,
-    settings: RuntimeSettings,
-    workspace_id: str,
-    build_executors: BuildExecutors,
-    stop: asyncio.Event,
-    watchdog: _DaemonWatchdog,
-    grace: float,
-) -> None:
-    executors: ExecutorBundle | None = None
-    try:
-        with watchdog.limit(grace + 5):
-            await store.open()
-
-        with watchdog.limit(grace + 20):
-            executors = await build_executors(store, settings, workspace_id)
-        worker = Worker(
-            store,
-            settings,
-            run_turn=executors.run_turn,
-            run_effect=executors.run_effect,
-            watchdog=watchdog.limit,
-        )
-        await worker.run(stop)
-    finally:
-        try:
-            if executors is not None:
-                with watchdog.limit(grace):
-                    await executors.aclose()
-        finally:
-            with watchdog.limit(grace):
-                await store.close()
-
-
-def _run_daemon(
-    store: PostgresStore,
-    settings: RuntimeSettings,
-    workspace_id: str,
-    build_executors: BuildExecutors,
-) -> None:
-    stop = asyncio.Event()
-    watchdog = _DaemonWatchdog()
-    runner = asyncio.Runner()
-    loop = runner.get_loop()
-    stopping = False
-
-    def request_shutdown(signum: int, frame: FrameType | None) -> None:
-        nonlocal stopping
-        if stopping:
-            os._exit(128 + signum)
-
-        stopping = True
-        # Allow a cleanup interval plus time for database finalization and resource closure.
-        watchdog.shutdown_after(2 * settings.shutdown_grace + settings.guard_timeout)
-        loop.call_soon_threadsafe(stop.set)
-
-    alarm = signal.signal(signal.SIGALRM, signal.SIG_DFL)
-    interrupt = signal.signal(signal.SIGINT, request_shutdown)
-    terminate = signal.signal(signal.SIGTERM, request_shutdown)
-    try:
-        runner.run(
-            _serve(
-                store,
-                settings,
-                workspace_id,
-                build_executors,
-                stop,
-                watchdog,
-                settings.shutdown_grace,
-            )
-        )
-    finally:
-        try:
-            with watchdog.limit(settings.shutdown_grace):
-                runner.close()
-        finally:
-            signal.signal(signal.SIGINT, interrupt)
-            signal.signal(signal.SIGTERM, terminate)
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, alarm)
-
-
 class _JsonFormatter(logging.Formatter):
+    @override
     def format(self, record: logging.LogRecord) -> str:
-        fields = {"level": record.levelname, "event": record.msg}
+        fields: dict[str, object] = {"level": record.levelname, "event": record.msg}
         for key in ("task_id", "source", "kind", "status", "recovered_count", "reason"):
             if key in record.__dict__:
                 fields[key] = record.__dict__[key]
@@ -203,69 +83,213 @@ class _JsonFormatter(logging.Formatter):
         return dumps(fields)
 
 
-def _configure_logging() -> None:
+def _configure_logging(level_name: str) -> None:
+    level = getattr(logging, level_name, logging.INFO)
     handler = logging.StreamHandler()
     handler.addFilter(logging.Filter("assistant"))
     handler.setFormatter(_JsonFormatter())
-    # Driver diagnostics can contain connection details or values from SQL errors.
-    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+
+    logging.basicConfig(level=level, handlers=[handler], force=True)
 
 
-async def _build_demo_executors(
+async def _serve(settings: Settings, stop: asyncio.Event, watchdog: _DaemonWatchdog) -> None:
+    pool = PostgresPool(settings.database_url)
+    gateway = LiteLLMGateway(settings.gateway.base_url, settings.gateway.api_key)
+    telegram_transport = (
+        TelegramTransport(settings.telegram.token, settings.telegram.chat_id) if settings.telegram is not None else None
+    )
+
+    docker_limits = ContainerLimits(
+        cpus=settings.docker.cpus,
+        memory_mib=settings.docker.memory_mib,
+        pids=settings.docker.pids,
+        tmp_mib=settings.docker.tmp_mib,
+        shm_mib=settings.docker.shm_mib,
+        operation_timeout=settings.docker.timeout,
+        cleanup_timeout=settings.docker.cleanup_timeout,
+    )
+    runtime = DockerContainerRuntime(limits=docker_limits)
+    workspace = DockerWorkspaceBackend(
+        {settings.authorization.workspace_id: settings.docker.workspace},
+        image=settings.docker.sandbox_image,
+        shell=settings.docker.shell,
+        max_output_bytes=settings.docker.output_bytes,
+        runtime=runtime,
+        validate_paths=True,
+    )
+
+    try:
+        with watchdog.limit(_SHUTDOWN_GRACE_SECONDS + 5):
+            await pool.open()
+            try:
+                await workspace.verify_ready(deadline=Deadline.after(settings.docker.timeout))
+            except UnavailableError as exc:
+                if not runtime.is_blocked:
+                    raise
+                _log.error("agent_worker_blocked", extra={"reason": exc.failure.message})
+
+        chat_id = settings.telegram.chat_id if settings.telegram is not None else None
+        store = PostgresStore(pool, settings.database_url, telegram_chat_id=chat_id)
+        extensions = UnavailableExtensions()
+        reminders = ReminderService(store, configured=settings.telegram is not None)
+        dispatcher = ToolDispatcher(workspace, extensions, reminders, store, store)
+
+        context = ContextBuilder(
+            store,
+            gateway,
+            extensions,
+            limits=settings.gateway.context,
+            timezone=settings.timezone,
+            embedding_model=settings.gateway.embedding_model,
+            embedding_space=settings.gateway.embedding_space,
+        )
+        loop = AgentLoop(gateway, context, dispatcher, max_output=settings.gateway.context.output)
+
+        def docker_blocked_reason() -> str | None:
+            if not runtime.is_blocked:
+                return None
+            return runtime.blocked_reason or "Docker runtime is blocked pending operator cleanup."
+
+        worker = Worker(
+            store,
+            loop,
+            dispatcher,
+            owner_id=settings.owner_id,
+            authorization=settings.authorization,
+            execution_seconds=settings.execution_seconds,
+            is_blocked=docker_blocked_reason,
+        )
+
+        await _run_services(worker, store, telegram_transport, chat_id=chat_id, stop=stop)
+    finally:
+        with watchdog.limit(_SHUTDOWN_GRACE_SECONDS):
+            await gateway.close()
+            if telegram_transport is not None:
+                await telegram_transport.close()
+            await pool.close()
+
+
+async def _run_services(
+    worker: Worker,
     store: PostgresStore,
-    settings: RuntimeSettings,
-    workspace_id: str,
-) -> ExecutorBundle:
-    async def close() -> None:
-        return None
+    telegram_transport: TelegramTransport | None,
+    *,
+    chat_id: int | None,
+    stop: asyncio.Event,
+) -> None:
+    tasks: list[asyncio.Task[None]] = [asyncio.create_task(worker.run(), name="worker")]
+    if chat_id is not None and telegram_transport is not None:
+        scheduler = Scheduler(store, destination=chat_id)
+        delivery = DeliverySender(store, telegram_transport)
+        tasks.extend(
+            (
+                asyncio.create_task(scheduler.run(), name="scheduler"),
+                asyncio.create_task(delivery.run(), name="delivery"),
+            )
+        )
+        _log.info("telegram_inbound_not_integrated", extra={"reason": "Telegram outbound active; poller pending"})
 
-    return ExecutorBundle(_demo_turn, None, close)
+    stop_task = asyncio.create_task(stop.wait(), name="stop")
+
+    try:
+        done, _ = await asyncio.wait((*tasks, stop_task), return_when=asyncio.FIRST_COMPLETED)
+        for finished in done:
+            if finished is not stop_task:
+                finished.result()
+    finally:
+        for task in (*tasks, stop_task):
+            if not task.done():
+                task.cancel()
+
+        await asyncio.gather(*tasks, stop_task, return_exceptions=True)
+
+
+def _run_daemon(settings: Settings) -> None:
+    with daemon_lock(settings.state_dir):
+        stop = asyncio.Event()
+        watchdog = _DaemonWatchdog()
+        runner = asyncio.Runner()
+        loop = runner.get_loop()
+        stopping = False
+
+        def request_shutdown(signum: int, _frame: FrameType | None) -> None:
+            nonlocal stopping
+            if stopping:
+                os._exit(128 + signum)
+            stopping = True
+            watchdog.shutdown_after(2 * _SHUTDOWN_GRACE_SECONDS)
+            loop.call_soon_threadsafe(stop.set)
+
+        alarm = signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        interrupt = signal.signal(signal.SIGINT, request_shutdown)
+        terminate = signal.signal(signal.SIGTERM, request_shutdown)
+
+        try:
+            runner.run(_serve(settings, stop, watchdog))
+        finally:
+            try:
+                with watchdog.limit(_SHUTDOWN_GRACE_SECONDS):
+                    runner.close()
+            finally:
+                signal.signal(signal.SIGINT, interrupt)
+                signal.signal(signal.SIGTERM, terminate)
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, alarm)
+
+
+def _run_chat(settings: Settings) -> None:
+    pool = PostgresPool(settings.database_url)
+    gateway = LiteLLMGateway(settings.gateway.base_url, settings.gateway.api_key)
+    chat_id = settings.telegram.chat_id if settings.telegram is not None else None
+    store = PostgresStore(pool, settings.database_url, telegram_chat_id=chat_id)
+    service = ApplicationService(store, owner_id=settings.owner_id, authorization=settings.authorization)
+    memory = MemoryService(
+        store,
+        gateway,
+        owner_id=settings.owner_id,
+        model=settings.gateway.embedding_model,
+        space=settings.gateway.embedding_space,
+    )
+    with asyncio.Runner() as runner:
+        try:
+            runner.run(pool.open())
+
+            CLI(service, owner_id=settings.owner_id, memory=memory).run(runner)
+        finally:
+            runner.run(gateway.close())
+            runner.run(pool.close())
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="assistant", description="BarmaleyAI")
-    commands = parser.add_subparsers(dest="command")
-    commands.add_parser("serve", help="Run the task daemon").add_argument(
-        "--demo", action="store_true", help="Run the demo echo executor against the disposable demo database"
-    )
-    commands.add_parser("chat", help="Open the interactive CLI").add_argument(
-        "--demo", action="store_true", help="Use the disposable demo database"
-    )
+    parser = argparse.ArgumentParser(prog="assistant", description="BarmaleyAI personal assistant")
+    parser.add_argument("command", choices=("check-config", "serve", "chat"))
     args = parser.parse_args()
-    if args.command is None:
-        parser.print_help()
+    command: object = args.command
+
+    try:
+        settings = load_settings(os.environ)
+    except (ValueError, KeyError) as exc:
+        sys.stderr.write(f"Invalid configuration: {exc}\n")
+        return 2
+
+    if command == "check-config":
+        sys.stdout.write("Configuration syntax is valid. External services have not been checked.\n")
         return 0
 
-    _configure_logging()
-    try:
-        factory = _PRODUCTION_EXECUTORS
+    _configure_logging(settings.log_level)
 
-        store, settings, workspace_id = _load_configuration(args.demo)
-        if args.command == "chat":
-            with asyncio.Runner() as runner:
-                try:
-                    runner.run(store.open())
-                    CLI(AgentService(store, settings), settings, workspace_id, demo=args.demo).run(runner)
-                finally:
-                    runner.run(store.close())
-        elif args.demo:
-            _run_daemon(store, settings, workspace_id, _build_demo_executors)
+    try:
+        if command == "serve":
+            _run_daemon(settings)
         else:
-            _run_daemon(store, settings, workspace_id, factory)
-    except (ConfigurationError, ExecutorConfigurationError, WorkerGuardError, WorkerError) as exc:
-        _log.error("application_failed", extra={"reason": str(exc)})
-        return 1
-    except PoolTimeout:
-        _log.error("application_failed", extra={"reason": "Database pool did not become ready in time."})
-        return 1
-    except Exception:
-        _log.error("application_failed", extra={"reason": "Unexpected startup or runtime failure."})
+            _run_chat(settings)
+    except AssistantError as exc:
+        _log.error("application_failed", extra={"reason": f"{exc.failure.code}: {exc.failure.message}"})
         return 1
     except KeyboardInterrupt:
         return 130
+    except (OSError, RuntimeError, ValueError) as exc:
+        _log.error("application_failed", extra={"reason": str(exc)})
+        return 1
 
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -1,26 +1,29 @@
 from dataclasses import dataclass
 from typing import Literal
+from uuid import UUID
 
-type TargetOS = Literal["linux", "windows"]
-
-
-@dataclass(frozen=True)
-class Actor:
-    owner_id: str
+type Grant = Literal["file.write", "shell.execute", "reminder.write"]
+type Channel = Literal["cli", "telegram"]
 
 
-@dataclass(frozen=True)
-class Scope:
-    owner: str
-    conversation: str
-    task: str
-    workspace: str
-    target_os: TargetOS
-    grants: frozenset[str]
-
-
-@dataclass(frozen=True)
-class EffectAuthorization:
+@dataclass(frozen=True, slots=True)
+class Authorization:
+    workspace_id: str
+    grants: frozenset[Grant]
     policy_version: str
     workspace_version: str
-    grants: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class Scope:
+    owner_id: str
+    conversation_id: UUID
+    task_id: int
+    authorization: Authorization
+
+
+@dataclass(frozen=True, slots=True)
+class RequestKey:
+    owner_id: str
+    channel: Channel
+    key: str

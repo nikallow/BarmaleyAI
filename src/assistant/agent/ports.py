@@ -1,57 +1,64 @@
-from dataclasses import dataclass
+from collections.abc import Sequence
 from typing import Protocol
+from uuid import UUID
 
-from ..domain.identity import Actor, Scope
-from ..domain.json import Obj
-from ..domain.memory import HistorySnapshot, Summary
-from ..domain.messages import AssistantTurn, ToolCall
-from ..domain.tools import ToolResult
-
-
-@dataclass
-class TurnContextBudget:
-    compactions: int = 0
+from assistant.domain.extensions import ExtensionState
+from assistant.domain.identity import Scope
+from assistant.domain.json import Object
+from assistant.domain.memory import Embedding, HistorySnapshot, MemoryHit, Summary
+from assistant.domain.messages import Message, ModelResponse, ToolCall
+from assistant.domain.time import Deadline
+from assistant.domain.tools import ToolResult
 
 
-class ChatGateway(Protocol):
+class ModelGateway(Protocol):
     async def complete(
-        self,
-        *,
-        messages: list[Obj],
-        tools: list[Obj],
-        model: str,
-        max_output: int,
-    ) -> AssistantTurn: ...
+        self, *, messages: Sequence[Object], tools: Sequence[Object], model: str, max_output: int, deadline: Deadline
+    ) -> ModelResponse: ...
 
+    async def count_tokens(
+        self, *, messages: Sequence[Object], tools: Sequence[Object], model: str, deadline: Deadline
+    ) -> int: ...
 
-class Dispatcher(Protocol):
-    def schemas(self, scope: Scope) -> list[Obj]: ...
-
-    async def invoke(self, scope: Scope, call: ToolCall, *, deadline: float) -> ToolResult: ...
-
-
-class ContextProvider(Protocol):
-    async def prepare(
-        self,
-        scope: Scope,
-        text: str,
-        *,
-        tools: tuple[Obj, ...],
-        turn_messages: tuple[Obj, ...],
-        context_budget: TurnContextBudget,
-        deadline: float,
-    ) -> tuple[Obj, ...]: ...
+    async def embed(self, *, text: str, model: str, space: str, deadline: Deadline) -> Embedding: ...
 
 
 class ContextStore(Protocol):
-    async def history(self, actor: Actor, conversation_id: str) -> HistorySnapshot: ...
+    async def history(self, owner_id: str, conversation_id: UUID) -> HistorySnapshot: ...
 
-    async def save_summary_if_current(
+    async def save_summary(
         self,
-        actor: Actor,
-        conversation_id: str,
+        owner_id: str,
+        conversation_id: UUID,
         summary: Summary,
         *,
         expected_history_seq: int,
         expected_summary_seq: int,
     ) -> bool: ...
+
+    async def search_memories(self, scope: Scope, embedding: Embedding, *, limit: int) -> tuple[MemoryHit, ...]: ...
+
+
+class InstructionProvider(Protocol):
+    async def begin(self, scope: Scope, *, deadline: Deadline) -> ExtensionState: ...
+
+
+class ContextSession(Protocol):
+    @property
+    def extensions(self) -> ExtensionState: ...
+
+    async def prepare(
+        self, current: Sequence[Message], tools: Sequence[Object], *, deadline: Deadline
+    ) -> tuple[Object, ...]: ...
+
+
+class ContextProvider(Protocol):
+    async def begin(self, scope: Scope, text: str, *, deadline: Deadline) -> ContextSession: ...
+
+
+class Dispatcher(Protocol):
+    def schemas(self, scope: Scope, extensions: ExtensionState) -> tuple[Object, ...]: ...
+
+    async def invoke(
+        self, scope: Scope, call: ToolCall, extensions: ExtensionState, *, deadline: Deadline
+    ) -> ToolResult: ...

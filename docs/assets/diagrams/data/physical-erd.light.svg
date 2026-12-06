@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 620" width="1000" height="620" role="img" aria-label="data/physical-erd">
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L7 4 L0 8 Z" fill="#64748b"/></marker></defs>
+<rect x="400" y="10" width="200" height="75" rx="7" fill="#f4f7fa" stroke="#0d9488" stroke-width="1.5"/>
+<text x="500.0" y="32" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="600" fill="#202631">conversations</text>
+<text x="500.0" y="50" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">PK id</text>
+<text x="500.0" y="65" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">UNIQUE id, owner, workspace</text>
+<rect x="400" y="140" width="200" height="90" rx="7" fill="#f4f7fa" stroke="#0d9488" stroke-width="1.5"/>
+<text x="500.0" y="162" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="600" fill="#202631">tasks</text>
+<text x="500.0" y="180" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">PK id</text>
+<text x="500.0" y="195" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">FK conversation / owner</text>
+<text x="500.0" y="210" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">UNIQUE proposal_id</text>
+<rect x="110" y="140" width="200" height="90" rx="7" fill="#f4f7fa" stroke="#64748b" stroke-width="1.5"/>
+<text x="210.0" y="162" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="600" fill="#202631">proposals</text>
+<text x="210.0" y="180" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">PK id</text>
+<text x="210.0" y="195" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">FK origin Turn</text>
+<text x="210.0" y="210" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">UNIQUE id, conversation, owner</text>
+<rect x="690" y="140" width="200" height="90" rx="7" fill="#f4f7fa" stroke="#64748b" stroke-width="1.5"/>
+<text x="790.0" y="162" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="600" fill="#202631">history_items</text>
+<text x="790.0" y="180" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">PK conversation_id, seq</text>
+<text x="790.0" y="195" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">FK conversation_id, task_id</text>
+<text x="790.0" y="210" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">Generated boundary / source</text>
+<rect x="690" y="290" width="200" height="75" rx="7" fill="#f4f7fa" stroke="#64748b" stroke-width="1.5"/>
+<text x="790.0" y="312" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="600" fill="#202631">summaries</text>
+<text x="790.0" y="330" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">PK conversation_id</text>
+<text x="790.0" y="345" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">FK boundary</text>
+<rect x="690" y="420" width="200" height="75" rx="7" fill="#f4f7fa" stroke="#64748b" stroke-width="1.5"/>
+<text x="790.0" y="442" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="600" fill="#202631">memories</text>
+<text x="790.0" y="460" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">PK id</text>
+<text x="790.0" y="475" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">FK rememberable source</text>
+<rect x="110" y="290" width="200" height="75" rx="7" fill="#f4f7fa" stroke="#64748b" stroke-width="1.5"/>
+<text x="210.0" y="312" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="600" fill="#202631">effects</text>
+<text x="210.0" y="330" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">PK id</text>
+<text x="210.0" y="345" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">UNIQUE task_id, invocation_key</text>
+<rect x="400" y="290" width="200" height="75" rx="7" fill="#f4f7fa" stroke="#64748b" stroke-width="1.5"/>
+<text x="500.0" y="312" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="600" fill="#202631">reminders</text>
+<text x="500.0" y="330" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">PK id</text>
+<text x="500.0" y="345" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">UNIQUE origin Effect task</text>
+<rect x="400" y="420" width="200" height="90" rx="7" fill="#f4f7fa" stroke="#0d9488" stroke-width="1.5"/>
+<text x="500.0" y="442" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="600" fill="#202631">deliveries</text>
+<text x="500.0" y="460" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">PK id</text>
+<text x="500.0" y="475" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">UNIQUE task_id / reminder_id</text>
+<text x="500.0" y="490" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">Exactly one source</text>
+<rect x="20" y="525" width="285" height="75" rx="7" fill="#f4f7fa" stroke="#64748b" stroke-width="1.5"/>
+<text x="162.5" y="547" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="600" fill="#202631">incoming_requests</text>
+<text x="162.5" y="565" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">PK owner_id, channel, request_key</text>
+<rect x="690" y="525" width="285" height="75" rx="7" fill="#f4f7fa" stroke="#64748b" stroke-width="1.5"/>
+<text x="832.5" y="547" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="600" fill="#202631">telegram_checkpoint</text>
+<text x="832.5" y="565" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11" fill="#64748b">PK bot_id · generation, next_offset</text>
+<path d="M500 140 V85" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+<path d="M310 163 H400" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+<path d="M400 206 H310" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+<path d="M690 185 H600" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+<path d="M790 290 V230" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+<path d="M890 457 H920 V205 H890" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+<path d="M310 327 H350 V212 H400" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+<path d="M500 290 V230" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+<path d="M500 420 V365" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+<path d="M400 465 H365 V198 H400" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+<text x="25" y="25" font-family="system-ui,sans-serif" font-size="12" fill="#64748b">Стрелки: внешний ключ → родительская таблица</text>
+<text x="20" y="512" font-family="system-ui,sans-serif" font-size="12" fill="#64748b">Независимые ключи дедупликации и polling</text>
+</svg>

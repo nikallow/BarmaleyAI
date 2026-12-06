@@ -2189,13 +2189,13 @@ class PostgresStore:
 
     # --- TelegramUpdates ---
 
-    async def checkpoint(self, bot_id: int) -> tuple[UUID, int | None, datetime | None]:
+    async def checkpoint(self, bot_id: int) -> tuple[UUID, int | None, datetime | None, datetime]:
         with _translate_store_errors():
             async with self._pool.connection() as conn, conn.transaction():
                 row = await (
                     await conn.execute(
                         (
-                            "SELECT generation, next_offset, last_update_at "
+                            "SELECT generation, next_offset, last_update_at, clock_timestamp() AS observed_at "
                             "FROM telegram_checkpoint WHERE bot_id = %(bot_id)s"
                         ),
                         {"bot_id": bot_id},
@@ -2216,7 +2216,7 @@ class PostgresStore:
                     row = await (
                         await conn.execute(
                             (
-                                "SELECT generation, next_offset, last_update_at "
+                                "SELECT generation, next_offset, last_update_at, clock_timestamp() AS observed_at "
                                 "FROM telegram_checkpoint WHERE bot_id = %(bot_id)s"
                             ),
                             {"bot_id": bot_id},
@@ -2229,9 +2229,11 @@ class PostgresStore:
 
                 raw_offset = row["next_offset"]
                 next_offset = _int(row, "next_offset") if raw_offset is not None else None
-                return _uuid(row, "generation"), next_offset, _opt_dt(row, "last_update_at")
+                return _uuid(row, "generation"), next_offset, _opt_dt(row, "last_update_at"), _dt(row, "observed_at")
 
-    async def advance(self, bot_id: int, generation: UUID, update_id: int) -> None:
+    async def advance(
+        self, bot_id: int, generation: UUID, update_id: int, *, observed_at: datetime | None = None
+    ) -> None:
         with _translate_store_errors():
             async with self._pool.connection() as conn, conn.transaction():
                 updated = await (
@@ -2239,14 +2241,21 @@ class PostgresStore:
                         """
                             UPDATE telegram_checkpoint
                             SET next_offset = %(next_offset)s,
-                                last_update_at = clock_timestamp(),
-                                updated_at = clock_timestamp()
+                                last_update_at = CASE WHEN next_offset = %(next_offset)s THEN last_update_at
+                                    ELSE LEAST(%(observed_at)s::timestamptz, clock_timestamp()) END,
+                                updated_at = CASE WHEN next_offset = %(next_offset)s THEN updated_at
+                                    ELSE clock_timestamp() END
                             WHERE bot_id = %(bot_id)s
                               AND generation = %(generation)s
                               AND (next_offset IS NULL OR next_offset <= %(next_offset)s)
                             RETURNING bot_id
                             """,
-                        {"bot_id": bot_id, "generation": generation, "next_offset": update_id + 1},
+                        {
+                            "bot_id": bot_id,
+                            "generation": generation,
+                            "next_offset": update_id + 1,
+                            "observed_at": observed_at,
+                        },
                     )
                 ).fetchone()
 

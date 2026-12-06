@@ -1,18 +1,46 @@
 import asyncio
+import logging
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 
 import httpx
 
+from assistant.channels.telegram.models import TelegramUpdate
+from assistant.channels.telegram.ports import TelegramResponseTooLargeError, TelegramUnavailableError
 from assistant.domain.delivery import Delivery, SendResult
-from assistant.domain.json import Object, object_value, parse_json
+from assistant.domain.errors import AssistantError, ConflictError, ProtocolError
+from assistant.domain.json import Json, Object, text_value
 from assistant.domain.time import Deadline
+from assistant.infrastructure.telegram.parsing import (
+    BIGINT_MAX,
+    integer,
+    invalid_response,
+    parse_envelope,
+    parse_updates,
+)
+
+_RESPONSE_BYTES = 1024 * 1024
+_telegram_request = ContextVar("telegram_request", default=False)
+
+
+def _log_filter(_record: logging.LogRecord) -> bool:
+    return not _telegram_request.get()
+
+
+def _timeout_error() -> TelegramUnavailableError:
+    return TelegramUnavailableError("telegram_timeout", "Telegram request timed out")
 
 
 class TelegramTransport:
     def __init__(self, token: str, chat_id: int, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        # HTTPX logs the URL and HTTP Core traces exceptions and headers for this HTTP/1.1 client.
+        for logger in ("httpx", "httpcore.connection", "httpcore.http11"):
+            logging.getLogger(logger).addFilter(_log_filter)
+
         self._chat_id = chat_id
         self._client = httpx.AsyncClient(
             base_url=f"https://api.telegram.org/bot{token}/",
+            headers={"Accept-Encoding": "identity"},
             transport=transport,
             trust_env=False,
             follow_redirects=False,
@@ -20,6 +48,42 @@ class TelegramTransport:
 
     async def close(self) -> None:
         await self._client.aclose()
+
+    async def get_me(self, *, deadline: Deadline) -> int:
+        status, data = await self._request("getMe", {}, deadline=deadline)
+        bot = _api_result(status, data)
+        if not isinstance(bot, dict) or bot.get("is_bot") is not True:
+            invalid_response()
+
+        return integer(bot.get("id"))
+
+    async def get_updates(
+        self, *, offset: int | None, poll_timeout: int, limit: int, deadline: Deadline
+    ) -> tuple[TelegramUpdate, ...]:
+        if type(limit) is not int or not 1 <= limit <= 100 or type(poll_timeout) is not int or poll_timeout < 0:
+            msg = "Invalid Telegram polling limit or timeout"
+            raise ValueError(msg)
+
+        payload: Object = {"timeout": poll_timeout, "limit": limit, "allowed_updates": ["message", "callback_query"]}
+        if offset is not None:
+            if type(offset) is not int or not 0 <= offset <= BIGINT_MAX:
+                msg = "Invalid Telegram polling offset"
+                raise ValueError(msg)
+            payload["offset"] = offset
+
+        status, data = await self._request("getUpdates", payload, deadline=deadline)
+        return parse_updates(_api_result(status, data), offset=offset, limit=limit)
+
+    async def answer_callback_query(self, callback_id: str, *, deadline: Deadline) -> None:
+        if not callback_id:
+            msg = "Telegram callback identifier is empty"
+            raise ValueError(msg)
+
+        status, data = await self._request(
+            "answerCallbackQuery", {"callback_query_id": text_value(callback_id)}, deadline=deadline
+        )
+        if _api_result(status, data) is not True:
+            invalid_response()
 
     async def send(self, delivery: Delivery, *, deadline: Deadline) -> SendResult:
         if delivery.destination != self._chat_id:
@@ -30,30 +94,93 @@ class TelegramTransport:
             payload["reply_markup"] = {"inline_keyboard": [[button] for button in delivery.buttons]}
 
         try:
-            async with asyncio.timeout(deadline.require()):
-                response = await self._client.post("sendMessage", json=payload)
-                data = object_value(parse_json(response.text, max_bytes=1024 * 1024))
-        except httpx.RequestError, TimeoutError, TypeError, ValueError:
+            status, data = await self._request("sendMessage", payload, deadline=deadline)
+            return _parse_send_result(status, data)
+        except TelegramUnavailableError, ProtocolError:
             return SendResult("uncertain", error_code="delivery_unknown")
 
-        return _parse_send_result(response.status_code, data)
+    async def _request(self, method: str, payload: Object, *, deadline: Deadline) -> tuple[int, Object]:
+        remaining = deadline.remaining()
+        if remaining <= 0:
+            raise _timeout_error()
+
+        context = _telegram_request.set(True)
+        try:
+            async with (
+                asyncio.timeout(remaining),
+                self._client.stream("POST", method, json=payload, timeout=remaining) as response,
+            ):
+                return response.status_code, await _read_envelope(response)
+        except httpx.TimeoutException, TimeoutError:
+            error = _timeout_error()
+        except httpx.RequestError:
+            error = TelegramUnavailableError("telegram_network_error", "Telegram network request failed")
+        finally:
+            _telegram_request.reset(context)
+
+        raise error
+
+
+async def _read_envelope(response: httpx.Response) -> Object:
+    if 500 <= response.status_code <= 599:
+        # Intermediaries can send a 5xx page outside the Bot API envelope.
+        msg = "telegram_server_error"
+        raise TelegramUnavailableError(msg, "Telegram server is unavailable")
+
+    # HTTPX decompresses each raw chunk before exposing it. Require identity encoding
+    # so a compressed chunk cannot allocate more than the body limit in the decoder.
+    if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+        invalid_response()
+
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(chunk) > _RESPONSE_BYTES - len(body):
+            raise TelegramResponseTooLargeError
+        body.extend(chunk)
+
+    return parse_envelope(body, max_bytes=_RESPONSE_BYTES)
+
+
+def _retry_after(data: Object) -> int | None:
+    parameters = data.get("parameters")
+    if isinstance(parameters, dict) and "retry_after" in parameters:
+        return integer(parameters["retry_after"])
+
+    return None
+
+
+def _api_result(status: int, data: Object) -> Json:
+    if status == 200 and data["ok"] is True:
+        return data["result"]
+    if data["ok"] is not False or status != data["error_code"]:
+        invalid_response()
+
+    match status:
+        case 429:
+            msg = "telegram_rate_limit"
+            raise TelegramUnavailableError(msg, "Telegram rate limit exceeded", retry_after=_retry_after(data))
+        case 401 | 403:
+            msg = "telegram_unauthorized"
+            raise AssistantError(msg, "Telegram rejected bot authorization")
+        case 409:
+            msg = "telegram_polling_conflict"
+            raise ConflictError(msg, "Telegram reported a conflicting polling consumer or webhook")
+        case _:
+            msg = "telegram_rejected"
+            raise AssistantError(msg, "Telegram rejected the request")
 
 
 def _parse_send_result(http_status: int, data: Object) -> SendResult:
     if http_status == 200 and data.get("ok") is True:
         result = data.get("result")
         if isinstance(result, dict):
-            message_id = result.get("message_id")
-            if isinstance(message_id, int) and not isinstance(message_id, bool) and message_id > 0:
-                return SendResult("sent", external_message_id=message_id)
+            return SendResult("sent", external_message_id=integer(result.get("message_id")))
 
     if data.get("ok") is False:
         code = data.get("error_code")
         if http_status == 429 and code == 429:
-            parameters = data.get("parameters")
-            retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
-            delay = retry_after if isinstance(retry_after, int) and not isinstance(retry_after, bool) else 5
-            if 0 < delay <= 86400:
+            delay = _retry_after(data) or 5
+            if delay <= 86400:
                 return SendResult(
                     "rejected_temporary",
                     error_code="telegram_rate_limit",

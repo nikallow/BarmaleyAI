@@ -96,8 +96,14 @@ class DeliveryTransport(Protocol):
 
 
 class TelegramUpdates(Protocol):
-    async def checkpoint(self, bot_id: int) -> tuple[UUID, int | None, datetime | None]: ...
+    async def checkpoint(self, bot_id: int) -> tuple[UUID, int | None, datetime | None, datetime]:
+        """Return generation, next offset, last update time and database clock at the read."""
+        ...
 
-    async def advance(self, bot_id: int, generation: UUID, update_id: int) -> None: ...
+    async def advance(
+        self, bot_id: int, generation: UUID, update_id: int, *, observed_at: datetime | None = None
+    ) -> None:
+        """Advance the processed prefix using the database clock read before fetching the batch, if supplied."""
+        ...
 
     async def reset_offset(self, bot_id: int, generation: UUID) -> UUID: ...

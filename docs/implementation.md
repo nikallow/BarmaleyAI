@@ -61,6 +61,7 @@ tools → domain, tools.ports, tools.catalog
 extensions → domain, tools.catalog
 channels → domain, application
 infrastructure → domain, contracts from application, agent, tools, extensions
+infrastructure.telegram → channels.telegram.models, channels.telegram.ports
 ```
 
 </details>
@@ -100,7 +101,8 @@ infrastructure → domain, contracts from application, agent, tools, extensions
 | `ToolDispatcher` | Связывает определения инструментов, проверку политики, backend и журнал эффектов |
 | `ToolDefinition` | Формирует модельную схему и валидирует те же аргументы |
 | `LiteLLMGateway` | Один HTTP-клиент для model calls процесса, закрывается при остановке |
-| `TelegramTransport` | Один HTTP-клиент для отправок в разрешённый чат |
+| `TelegramTransport` | Один HTTPX-клиент для `getMe`, `getUpdates`, `answerCallbackQuery` и отправки в разрешённый чат |
+| `TelegramPoller` | Один последовательный цикл на бота. Авторизация, ключ запроса и продвижение персистентного checkpoint |
 | `DeliverySender` | Независимый цикл получения и завершения исходящих доставок |
 | `ChannelSession`, `CLI` | Активный диалог и интерактивный терминальный интерфейс владельца |
 | `PostgresPool`, `PostgresStore` | Асинхронный пул, соединения с `DictRow` и транзакционная реализация всех store-контрактов |
@@ -116,12 +118,15 @@ Scope, Deadline, Transcript и результаты операций перед�
 | Граница | Объявление |
 | --- | --- |
 | Прикладное хранение, Worker, очередь, память, Scheduler, outbox, Telegram checkpoint | `src/assistant/application/ports.py` |
+| `UpdateSource`, `UpdateHandler` | `src/assistant/channels/telegram/ports.py` |
 | ModelGateway, ContextStore, ContextProvider, ContextSession, Dispatcher | `src/assistant/agent/ports.py` |
 | WorkspaceBackend, Extensions, ProposalStore, EffectJournal, ReminderBackend | `src/assistant/tools/ports.py` |
 | ReminderStore | `src/assistant/application/reminders.py` |
 | ContainerRuntime | `src/assistant/infrastructure/docker/runtime.py` |
 
 `WorkspaceBackend.execute` принимает только доверенный Scope и нормализованный WorkspaceRequest. Для операции записи callback `observe` фиксирует известный EffectObservation до завершения очистки. В итоговом OperationResult эффект и cleanup представлены отдельно. Нельзя потерять полученный эффект при таймауте или очистке.
+
+`TelegramTransport` выполняет один POST на вызов с абсолютным дедлайном. Ответ читается потоково в пределах 1 МиБ и разбирается как UTF-8 JSON. Клиент запрашивает `Accept-Encoding: identity` и отклоняет сжатый ответ до декодирования. Это ограничивает память независимо от размера распакованного HTTP-чанка. Логирование URL и сетевых подробностей HTTPX и HTTP Core подавляется в контексте вызова Bot API. Сетевые ошибки передаются фиксированными сообщениями без текста исходного исключения. Timeout или неясный результат `sendMessage` остаётся `uncertain`. Bootstrap пока использует этот адаптер для исходящей доставки.
 
 `ToolResult.proposal_id` является внутренним доверенным полем, не частью произвольного вывода инструмента. AgentLoop возвращает TurnResult с transcript и идентификаторами Proposal. Runtime проверяет их принадлежность исходному Turn и сохраняет итог одной транзакцией.
 

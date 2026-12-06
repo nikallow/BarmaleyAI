@@ -243,12 +243,12 @@ async def _verify_outbox_and_checkpoint(store: PostgresStore) -> None:
     await store.finish_delivery(delivery, SendResult("sent", external_message_id=999))
 
     # T09: telegram checkpoint
-    gen, offset, _ = await store.checkpoint(12345)
+    gen, offset, _, _ = await store.checkpoint(12345)
 
     assert offset is None
 
     await store.advance(12345, gen, 100)
-    _, offset2, _ = await store.checkpoint(12345)
+    _, offset2, _, _ = await store.checkpoint(12345)
 
     assert offset2 == 101
 
